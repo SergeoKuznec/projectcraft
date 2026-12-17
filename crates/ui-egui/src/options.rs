@@ -6,7 +6,8 @@
 //! of range says why and changes nothing. A new typed option is a new row in [`ROWS`].
 
 use egui::RichText;
-use projectcraft_engine::model::{Project, TaskType, UnitsFormat};
+use projectcraft_engine::model::{Currency, KNOWN_CURRENCIES, Project, TaskType, UnitsFormat};
+use projectcraft_engine::time::Date;
 use serde_json::{Map, Value, json};
 
 use crate::App;
@@ -96,6 +97,8 @@ fn hours(s: &str, max: u32) -> Option<Value> {
 /// The dialog's own state: each row's text as typed, and the schedule options as picked, read
 /// from the project when it opens.
 pub(crate) struct OptionsForm {
+    /// The project's start date as typed.
+    start: String,
     texts: Vec<String>,
     task_type: TaskType,
     effort_driven: bool,
@@ -105,10 +108,24 @@ pub(crate) struct OptionsForm {
 impl OptionsForm {
     fn read(project: &Project) -> Self {
         OptionsForm {
+            start: project.start.to_string(),
             texts: ROWS.iter().map(|r| (r.read)(project)).collect(),
             task_type: project.options.task_type,
             effort_driven: project.options.effort_driven,
             units_format: project.options.units_format,
+        }
+    }
+
+    /// Fills the three currency rows from a code in the list.
+    fn pick_currency(&mut self, code: &str) {
+        let Ok(c) = Currency::new(code, None, None) else { return };
+        for (row, text) in ROWS.iter().zip(self.texts.iter_mut()) {
+            match row.param {
+                "currency" => *text = c.code.clone(),
+                "currencySymbol" => *text = c.symbol.clone(),
+                "currencyDigits" => *text = c.digits.to_string(),
+                _ => {}
+            }
         }
     }
 
@@ -158,11 +175,30 @@ impl App {
             );
             ui.add_space(10.0);
             egui::Grid::new("project_options_rows").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                let label = ui.label(tl!("Project start"));
+                ui.add(egui::TextEdit::singleline(&mut form.start).desired_width(96.0)).labelled_by(label.id);
+                ui.label(RichText::new(tl!("YYYY-MM-DD")).color(t.text_dim));
+                ui.end_row();
+                let mut picked = None;
                 for (row, text) in ROWS.iter().zip(form.texts.iter_mut()) {
                     let label = ui.label(tl!(row.label));
                     ui.add(egui::TextEdit::singleline(text).desired_width(72.0)).labelled_by(label.id);
-                    ui.label(RichText::new(tl!(row.unit)).color(t.text_dim));
+                    if row.param == "currency" {
+                        // The common currencies to pick from; any other code can still be typed.
+                        egui::ComboBox::from_id_salt("currency_list").selected_text(tl!("Choose…")).width(96.0).show_ui(ui, |ui| {
+                            for (code, symbol, _) in KNOWN_CURRENCIES {
+                                if ui.selectable_label(text.eq_ignore_ascii_case(code), format!("{code}  {symbol}")).clicked() {
+                                    picked = Some(code);
+                                }
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new(tl!(row.unit)).color(t.text_dim));
+                    }
                     ui.end_row();
+                }
+                if let Some(code) = picked {
+                    form.pick_currency(code);
                 }
             });
             ui.add_space(10.0);
@@ -222,10 +258,17 @@ impl App {
         });
         let mut close = cancel || modal.should_close();
         if apply {
-            match form.params(&self.session.project) {
-                Err(why) => self.status = why.to_owned(),
-                Ok(params) if params.is_empty() => close = true,
-                Ok(params) => close = self.run("project.setOptions", Value::Object(params)),
+            // Every value is checked before anything is sent, and it all goes as one command.
+            let start = crate::iso_date(&form.start);
+            match (form.params(&self.session.project), start.parse::<Date>()) {
+                (Err(why), _) => self.status = why.to_owned(),
+                (_, Err(e)) => self.status = e.to_string(),
+                (Ok(mut params), Ok(date)) => {
+                    if date != self.session.project.start {
+                        params.insert("start".to_owned(), json!(start));
+                    }
+                    close = params.is_empty() || self.run("project.setOptions", Value::Object(params));
+                }
             }
         }
         if close {
@@ -306,6 +349,20 @@ mod tests {
         h.run_steps(3);
         assert!(h.state().options.is_none());
         assert!(!h.state().session.can_undo());
+    }
+
+    /// A new start date and a refused currency symbol change nothing; both good, they are one
+    /// undo step.
+    #[test]
+    fn the_start_date_applies_with_the_options_or_not_at_all() {
+        let mut s = projectcraft_engine::sample();
+        let before = s.project.clone();
+        assert!(s.run("project.setOptions", &json!({"start": "2026-12-01", "currencySymbol": "1x"})).is_err());
+        assert_eq!(s.project, before);
+        s.run("project.setOptions", &json!({"start": "2026-12-01", "currency": "eur"})).unwrap();
+        assert_eq!(s.project.start.to_string(), "2026-12-01");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
     }
 
     /// A new currency code brings its symbol and places; amounts keep their value; one undo step.

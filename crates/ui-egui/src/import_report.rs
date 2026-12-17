@@ -41,8 +41,10 @@ impl App {
                 ui.label(tl!("Everything in the file was imported."));
             } else {
                 ui.label(
-                    RichText::new(tl!("Parts of the file converted, dropped or not imported yet, and tasks whose dates differ from the file's:"))
-                        .color(t.text_dim),
+                    RichText::new(tl!(
+                        "Parts of the file converted, dropped, kept for export or not imported yet, and tasks whose dates differ from the file's:"
+                    ))
+                    .color(t.text_dim),
                 );
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -55,18 +57,20 @@ impl App {
                             let colour = match l.outcome {
                                 Outcome::Converted => t.text,
                                 Outcome::Dropped => t.warning,
+                                Outcome::KeptForExport => t.text,
                                 Outcome::NotYetImported => t.text_dim,
                                 Outcome::DatesDiffer => t.accent_text,
                             };
-                            ui.label(RichText::new(tl!(l.outcome.label())).color(colour));
-                            ui.label(l.feature.as_str());
+                            let (result, feature, place, why) = i18n::import_report_line(l);
+                            ui.label(RichText::new(result).color(colour));
+                            ui.label(feature);
                             ui.scope(|ui| {
                                 ui.set_max_width(WHERE_W);
-                                ui.add(Label::new(l.place.as_str()).wrap());
+                                ui.add(Label::new(place).wrap());
                             });
                             ui.scope(|ui| {
                                 ui.set_max_width(WHY_W);
-                                ui.add(Label::new(RichText::new(l.why.as_str()).color(t.text_dim)).wrap());
+                                ui.add(Label::new(RichText::new(why).color(t.text_dim)).wrap());
                             });
                             ui.end_row();
                         }
@@ -76,7 +80,7 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button(tl!("Copy Report")).on_hover_text(tl!("Copy the report as text")).clicked() {
-                    ui.ctx().copy_text(report.text());
+                    ui.ctx().copy_text(i18n::import_report_text(report));
                 }
                 if ui.button(tl!("Close")).clicked() {
                     close = true;
@@ -179,6 +183,7 @@ mod tests {
         assert!(h.state().status().contains("CSV"), "{}", h.state().status());
         assert_eq!(std::fs::read(&csv).unwrap(), KITCHEN);
         // Without a Task Name column the import is refused and the project stays.
+        h.state_mut().write_file(&d.join("Kitchen refit.projectcraft")).unwrap();
         let bad = d.join("bad.csv");
         std::fs::write(&bad, "Name of task,Duration\nA,1\n").unwrap();
         h.state_mut().open_path(&bad);

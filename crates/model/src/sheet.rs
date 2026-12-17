@@ -96,6 +96,12 @@ impl<'a> SheetText<'a> {
         }
     }
 
+    /// A project-defined column's cell as editable text. Empty past the last row or for a blank
+    /// cell, just like the built-in columns.
+    pub fn custom_cell(&self, row: usize, column: crate::CustomColumnId) -> String {
+        self.project.tasks.get(row).and_then(|task| task.custom_values.get(&column)).cloned().unwrap_or_default()
+    }
+
     /// A task's own work ([`Project::task_work`]) from its assignments.
     fn own_work(&self, t: &Task) -> i64 {
         let list = self.assignments.get(&t.id).map_or(&[][..], Vec::as_slice);

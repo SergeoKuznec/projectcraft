@@ -239,14 +239,20 @@ fn each_dropped_base_calendar_and_task_calendar_has_a_line() {
     );
     let i = mspdi(&text);
     let got = |f: &str| lines(&i, f).iter().map(|l| (l.outcome, l.place.clone())).collect::<Vec<_>>();
-    assert_eq!(got("Base calendar"), [(Outcome::Dropped, "Night shift (UID 2)".to_string()), (Outcome::Dropped, "Winter hours (UID 5)".to_string())]);
+    assert_eq!(
+        got("Base calendar"),
+        [(Outcome::KeptForExport, "Night shift (UID 2)".to_string()), (Outcome::KeptForExport, "Winter hours (UID 5)".to_string())]
+    );
     assert_eq!(
         got("Task calendar"),
-        [(Outcome::Dropped, "Weekend crew (UID 4): ID 2 B, ID 4 D".to_string()), (Outcome::Dropped, "UID 9, not in the file: ID 3 C".to_string())],
+        [
+            (Outcome::KeptForExport, "Weekend crew (UID 4): ID 2 B, ID 4 D".to_string()),
+            (Outcome::KeptForExport, "UID 9, not in the file: ID 3 C".to_string()),
+        ],
         "a task on the project calendar (UID 1) or none (-1) has no line"
     );
-    assert_eq!(got("Resource calendars"), [(Outcome::Dropped, "Rhiannon Price (UID 3)".to_string())], "no resource uses it");
-    assert!(lines(&i, "Task calendar").iter().all(|l| l.why.contains("project calendar")));
+    assert_eq!(got("Resource calendars"), [(Outcome::KeptForExport, "Rhiannon Price (UID 3)".to_string())], "no resource uses it");
+    assert!(lines(&i, "Task calendar").iter().all(|l| l.why == "kept for export, not shown here"));
 }
 
 #[test]

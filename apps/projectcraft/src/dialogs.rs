@@ -58,8 +58,9 @@ impl Dialogs {
         // Open also takes Microsoft Project XML and CSV, which it imports as a new project.
         dialog = match request {
             FileRequest::Open => dialog
-                .add_filter("ProjectCraft project, Microsoft Project XML or CSV", &[EXTENSION, "xml", "csv"])
+                .add_filter("All project files (ProjectCraft, MS Project, CSV)", &[EXTENSION, "mpp", "mpt", "xml", "csv"])
                 .add_filter("ProjectCraft project", &[EXTENSION])
+                .add_filter("Microsoft Project", &["mpp", "mpt"])
                 .add_filter("Microsoft Project XML", &["xml"])
                 .add_filter("CSV", &["csv"]),
             FileRequest::SaveAs => dialog.add_filter("ProjectCraft project", &[EXTENSION]),

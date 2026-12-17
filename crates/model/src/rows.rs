@@ -91,6 +91,17 @@ impl Project {
             return Ok(());
         }
         let gone: BTreeSet<TaskId> = self.tasks.iter().zip(&doomed).filter(|(_, d)| **d).map(|(t, _)| t.id).collect();
+        if let Some(baseline) = self.baseline.as_mut() {
+            baseline.tasks.retain(|id, _| !gone.contains(id));
+            if baseline.tasks.is_empty() {
+                self.baseline = None;
+            }
+        }
+        self.mspdi.tasks.retain(|id, _| !gone.contains(id));
+        self.mspdi.assignments.retain(|key, _| {
+            let Some((task, _)) = key.split_once('/') else { return true };
+            task.parse::<u32>().map_or(true, |id| !gone.contains(&TaskId(id)))
+        });
         self.tasks.retain(|t| !gone.contains(&t.id));
         self.assignments.retain(|a| !gone.contains(&a.task));
         for t in &mut self.tasks {
@@ -118,6 +129,11 @@ impl Project {
             outline_level,
             deadline: None,
             fixed_cost: 0,
+            done: false,
+            percent_complete: 0,
+            custom_values: Default::default(),
+            custom_raw_values: Default::default(),
+            accounting: 0,
             task_type: self.options.task_type,
             effort_driven: self.options.effort_driven || self.options.task_type == TaskType::FixedWork,
             priority: crate::DEFAULT_PRIORITY,

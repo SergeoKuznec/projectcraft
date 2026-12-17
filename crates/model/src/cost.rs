@@ -247,6 +247,7 @@ impl Project {
             }
             for t in &mut p.tasks {
                 t.fixed_cost = scale(t.fixed_cost)?;
+                t.accounting = scale(t.accounting)?;
             }
         }
         p.currency = currency;

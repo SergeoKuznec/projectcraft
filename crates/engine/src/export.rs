@@ -139,9 +139,17 @@ mod tests {
     /// each cell as the sheet shows it; UTF-8 with a byte order mark, CRLF line ends.
     #[test]
     fn the_sample_exports_as_its_task_sheet() {
-        let s = crate::sample();
+        let mut s = crate::sample();
         let csv = s.export(Format::Csv).unwrap();
         assert_eq!(csv, s.export(Format::Csv).unwrap(), "deterministic");
+        let xml = s.export(Format::Mspdi).unwrap();
+        s.run(
+            "view.setPlanColumns",
+            &json!({"hidden": ["% Complete", "Resource Names", "Planned finish", "Late, days", "Fixed Cost", "Accounting"]}),
+        )
+        .unwrap();
+        assert_eq!(s.export(Format::Csv).unwrap(), csv, "Plan visibility does not affect CSV export");
+        assert_eq!(s.export(Format::Mspdi).unwrap(), xml, "Plan visibility does not affect MSPDI export");
         assert!(csv.starts_with('\u{FEFF}'), "a byte order mark");
         let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').split_terminator("\r\n").collect();
         assert_eq!(lines[0], "ID,Task Name,Duration,Work,Start,Finish,Predecessors,Resource Names,Cost,Fixed Cost,Deadline,Type,Effort Driven");
@@ -153,7 +161,6 @@ mod tests {
             assert!(line.contains(&sheet.cell(row, model::Column::Start)), "{line}");
         }
         // Hidden columns are not written; shown ones follow the column chooser's order.
-        let mut s = s;
         s.run("view.setColumns", &json!({"columns": ["Resource Names", "Duration"]})).unwrap();
         let csv = s.export(Format::Csv).unwrap();
         assert!(csv.starts_with("\u{FEFF}ID,Task Name,Resource Names,Duration\r\n"), "{csv}");

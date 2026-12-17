@@ -9,6 +9,7 @@
 mod export;
 mod file;
 mod import;
+mod mpp;
 
 use std::cell::OnceCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -94,7 +95,21 @@ impl Session {
         let mut s =
             Session { project, schedule, usage: OnceCell::new(), import_report: None, level_report: None, undo: Vec::new(), redo: Vec::new() };
         s.reschedule();
+        s.sync_preserved_task_baselines();
         s
+    }
+
+    /// Summary durations are rolled up during the initial schedule. Keep the opaque edit guard
+    /// aligned with that model-owned value; later commands deliberately do not call this.
+    fn sync_preserved_task_baselines(&mut self) {
+        for (id, saved) in &mut self.project.mspdi.tasks {
+            let Some(task) = self.project.tasks.iter().find(|task| task.id == *id) else { continue };
+            saved.duration = task.duration;
+            saved.duration_unit = task.duration_unit;
+            if let Some(duration) = saved.object.guard.get_mut(1) {
+                *duration = task.duration.to_string();
+            }
+        }
     }
 
     /// Schedules the project, after keeping its outline to the rule. Each summary task stores its
@@ -148,6 +163,18 @@ impl Session {
                 return Ok(());
             }
             "file.export" => return self.export_command(params),
+            "baseline.remember" => {
+                let replace = params.get("replace").and_then(Value::as_bool).unwrap_or(false);
+                if self.project.baseline.is_some() && !replace {
+                    return Err(CmdError::Params("a baseline already exists; confirm replacement with `replace: true`".into()));
+                }
+                let schedule = self.schedule.as_ref().map_err(Clone::clone)?;
+                let baseline = model::Baseline::capture(&self.project, schedule)?;
+                return self.apply(id, |p| {
+                    p.baseline = Some(baseline);
+                    Ok(())
+                });
+            }
             _ => {}
         }
         self.apply(id, |p| (spec.run)(p, params))
@@ -164,6 +191,18 @@ impl Session {
         let before = self.project.clone();
         let result = catch_unwind(AssertUnwindSafe(|| {
             edit(&mut self.project)?;
+            if before.start != self.project.start
+                || before.calendar != self.project.calendar
+                || before.options != self.project.options
+                || before.tasks != self.project.tasks
+                || before.resources != self.project.resources
+                || before.assignments != self.project.assignments
+            {
+                // Imported MSPDI dates are a one-time compatibility input.  Any scheduling edit,
+                // including a predecessor or calendar/resource change, returns the task to the
+                // ordinary working-calendar scheduler.
+                self.project.mspdi.schedule_pins.clear();
+            }
             self.reschedule();
             Ok(())
         }))
@@ -322,6 +361,14 @@ fn str_param<'a>(v: &'a Value, k: &str) -> Result<&'a str, CmdError> {
 
 fn int_param(v: &Value, k: &str) -> Result<i64, CmdError> {
     v.get(k).and_then(Value::as_i64).ok_or_else(|| CmdError::Params(format!("`{k}` (whole number) is required")))
+}
+
+fn custom_column_param(v: &Value) -> Result<model::CustomColumnId, CmdError> {
+    let id = u32::try_from(int_param(v, "column")?)
+        .ok()
+        .filter(|n| *n != 0)
+        .ok_or_else(|| CmdError::Params("`column` must be a positive column ID".into()))?;
+    Ok(model::CustomColumnId(id))
 }
 
 /// The `ids` param: a list of Unique IDs.
@@ -604,6 +651,9 @@ fn units(what: &str) -> Value {
 
 /// Most headings `view.setColumns` reads: every column and Task Name and ID, with room for repeats.
 const MAX_COLUMN_NAMES: usize = 64;
+/// A Plan has only six optional built-in columns; keep room for future headings in files and
+/// commands without allowing an unbounded JSON array.
+const MAX_PLAN_COLUMN_NAMES: usize = 32;
 
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -637,6 +687,7 @@ const COMMANDS: &[CommandSpec] = &[
                     "hoursPerWeek": {"type": "number", "minimum": 1, "maximum": 168, "description": "working hours in a week (w); default 40; whole minutes"},
                     "daysPerMonth": {"type": "integer", "minimum": 1, "maximum": 31, "description": "working days in a month (mo); default 20"},
                     "currency": {"type": "string", "description": "the project's one currency, as its ISO 4217 code (GBP, the default; EUR, USD, JPY, BHD…). No exchange rates: amounts keep their value, rounded half to even when the new currency has fewer decimal places. A known code brings its symbol and decimal places"},
+                    "start": date(),
                     "currencySymbol": {"type": "string", "description": "the symbol amounts show with (£, €, $, CHF); at most 8 characters, no digits, signs, commas or full stops. Absent: the currency's own"},
                     "currencyDigits": {"type": "integer", "minimum": 0, "maximum": model::MAX_CURRENCY_DIGITS, "description": "decimal places of the currency's minor unit (2 for pence, 0 for yen, 3 for fils). Absent: the currency's own"},
                     "defaultTaskType": {"type": "string", "enum": model::TaskType::NAMES, "description": "the type new tasks get; default Fixed Units"},
@@ -647,6 +698,10 @@ const COMMANDS: &[CommandSpec] = &[
             )
         },
         run: |p, v| {
+            // With the other options so that the dialog's Apply is all or nothing, and one undo step.
+            if v.get("start").is_some() {
+                p.start = date_param(v, "start")?;
+            }
             let mut o = p.options;
             if let Some(m) = hours_param(v, "hoursPerDay")? {
                 o.minutes_per_day = m;
@@ -834,6 +889,81 @@ const COMMANDS: &[CommandSpec] = &[
         },
     },
     CommandSpec {
+        id: "task.setFinish",
+        label: "Finish Date",
+        effect: Effect::Edit,
+        schema: || object(json!({"id": task_id(), "date": date()}), &["id", "date"]),
+        // The longest duration that still ends by the day given, found by asking the scheduler, so
+        // that the task's calendar, its people's hours and the time it starts all count.
+        run: |p, v| {
+            let id = id_param(v)?;
+            let day = date_param(v, "date")?;
+            if p.is_summary(id) {
+                return Err(CmdError::Params("a summary task's finish is rolled up from its subtasks and can't be set".into()));
+            }
+            let unit = p.task(id)?.duration_unit;
+            let now = model::schedule(p)?;
+            let dates = now.tasks.get(&id).ok_or_else(|| CmdError::Params("the task is not scheduled".into()))?;
+            if dates.finish == day {
+                return Ok(());
+            }
+            if day < dates.start {
+                return Err(CmdError::Params("a task can't finish before it starts".into()));
+            }
+            let ends_by = |p: &Project, minutes: i64| -> Result<bool, CmdError> {
+                let mut trial = p.clone();
+                trial.set_duration(id, minutes, unit)?;
+                Ok(model::schedule(&trial)?.tasks.get(&id).is_some_and(|d| d.finish <= day))
+            };
+            // No day holds more than 24 hours of work.
+            let most = day.days_since(dates.start).saturating_add(1).clamp(1, model::MAX_DAYS).saturating_mul(24 * 60);
+            let (mut low, mut high) = (0i64, most);
+            while low < high {
+                let middle = low + (high - low + 1) / 2;
+                if ends_by(p, middle).unwrap_or(false) {
+                    low = middle;
+                } else {
+                    high = middle - 1;
+                }
+            }
+            if low == 0 {
+                return Err(CmdError::Params("no working time between the start and that day".into()));
+            }
+            p.set_duration(id, low, unit)?;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "task.link",
+        label: "Link",
+        effect: Effect::Edit,
+        schema: || object(json!({"ids": {"type": "array", "items": task_id(), "description": "Unique IDs, in the order to link them"}}), &["ids"]),
+        // Each task to the one before it, finish to start: all of them or none.
+        run: |p, v| {
+            for pair in ids_param(v)?.windows(2) {
+                let [before, after] = pair else { continue };
+                let mut preds = p.task(*after)?.preds.clone();
+                if !preds.iter().any(|l| l.pred == *before) {
+                    preds.push(model::Link { pred: *before, kind: model::LinkKind::FS, lag: 0, lag_unit: model::DurationUnit::Days });
+                    p.set_preds(*after, preds)?;
+                }
+            }
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "task.unlink",
+        label: "Unlink",
+        effect: Effect::Edit,
+        schema: || object(json!({"ids": {"type": "array", "items": task_id(), "description": "Unique IDs"}}), &["ids"]),
+        run: |p, v| {
+            for id in ids_param(v)? {
+                p.set_preds(id, Vec::new())?;
+            }
+            Ok(())
+        },
+    },
+    CommandSpec {
         id: "task.setConstraint",
         label: "Constraint",
         effect: Effect::Edit,
@@ -855,6 +985,42 @@ const COMMANDS: &[CommandSpec] = &[
             let c = model::Constraint::from_code(str_param(v, "type")?, date)?;
             let id = id_param(v)?;
             p.task_mut(id)?.constraint = c;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "task.setStart",
+        label: "Start Date",
+        effect: Effect::Edit,
+        schema: || object(json!({"id": task_id(), "date": date()}), &["id", "date"]),
+        // Start No Earlier Than the day given. A day before the project's start moves the project
+        // start back too, holding every other free task on the day it already has.
+        run: |p, v| {
+            let id = id_param(v)?;
+            let day = date_param(v, "date")?;
+            p.task(id)?;
+            if day < p.start {
+                let schedule = model::schedule(p)?;
+                let outline = model::Outline::of(p);
+                for (row, task) in p.tasks.iter_mut().enumerate() {
+                    if task.id != id
+                        && !outline.is_summary(row)
+                        && task.preds.is_empty()
+                        && task.constraint == model::Constraint::Asap
+                        && let Some(dates) = schedule.tasks.get(&task.id)
+                    {
+                        task.constraint = model::Constraint::StartNoEarlierThan(dates.start);
+                    }
+                }
+                p.start = day;
+            }
+            p.task_mut(id)?.constraint = model::Constraint::StartNoEarlierThan(day);
+            // A link may still hold it later than the day typed, as when work began before what it
+            // waits for was finished: then the typed day wins. A day off stays with the calendar.
+            let held = model::schedule(p)?.tasks.get(&id).is_some_and(|d| d.start > day);
+            if held && p.calendar.is_workday(day) {
+                p.task_mut(id)?.constraint = model::Constraint::MustStartOn(day);
+            }
             Ok(())
         },
     },
@@ -926,6 +1092,100 @@ const COMMANDS: &[CommandSpec] = &[
                 None => return Err(CmdError::Params("`delay` is required".into())),
             };
             p.task_mut(id)?.leveling_delay = delay;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "task.setDone",
+        label: "Done",
+        effect: Effect::Edit,
+        schema: || object(json!({"id": task_id(), "done": {"type": "boolean"}}), &["id", "done"]),
+        run: |p, v| {
+            let done = v.get("done").and_then(Value::as_bool).ok_or_else(|| CmdError::Params("`done` must be a boolean".into()))?;
+            p.set_percent_complete(id_param(v)?, if done { 100 } else { 0 })?;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "task.setPercentComplete",
+        label: "Percent Complete",
+        effect: Effect::Edit,
+        schema: || object(json!({"id": task_id(), "percent": {"type": "integer", "minimum": 0, "maximum": 100}}), &["id", "percent"]),
+        run: |p, v| {
+            p.set_percent_complete(id_param(v)?, int_param(v, "percent")?)?;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "baseline.remember",
+        label: "Remember the plan",
+        effect: Effect::Edit,
+        schema: || object(json!({"replace": {"type": "boolean", "description": "confirm replacing an existing original plan"}}), &[]),
+        run: |_, _| Ok(()),
+    },
+    CommandSpec {
+        id: "baseline.clear",
+        label: "Forget baseline",
+        effect: Effect::Edit,
+        schema: no_params,
+        run: |p, _| {
+            p.baseline = None;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "column.add",
+        label: "Add Custom Column",
+        effect: Effect::Edit,
+        schema: || object(json!({"name": {"type": "string", "maxLength": model::MAX_CUSTOM_COLUMN_NAME}}), &["name"]),
+        run: |p, v| {
+            p.add_custom_column(str_param(v, "name")?)?;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "column.rename",
+        label: "Rename Custom Column",
+        effect: Effect::Edit,
+        schema: || object(json!({"column": task_id(), "name": {"type": "string", "maxLength": model::MAX_CUSTOM_COLUMN_NAME}}), &["column", "name"]),
+        run: |p, v| {
+            p.rename_custom_column(custom_column_param(v)?, str_param(v, "name")?)?;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "column.delete",
+        label: "Delete Custom Column",
+        effect: Effect::Edit,
+        schema: || object(json!({"column": task_id()}), &["column"]),
+        run: |p, v| {
+            p.delete_custom_column(custom_column_param(v)?)?;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "task.setCustomValue",
+        label: "Set Custom Value",
+        effect: Effect::Edit,
+        schema: || {
+            object(
+                json!({"id": task_id(), "column": task_id(), "value": {"type": "string", "maxLength": model::MAX_CUSTOM_VALUE}}),
+                &["id", "column", "value"],
+            )
+        },
+        run: |p, v| {
+            p.set_custom_value(id_param(v)?, custom_column_param(v)?, str_param(v, "value")?)?;
+            Ok(())
+        },
+    },
+    CommandSpec {
+        id: "task.setAccounting",
+        label: "Accounting",
+        effect: Effect::Edit,
+        schema: || object(json!({"id": task_id(), "amount": money("the task's accounting amount; 0 clears it")}), &["id", "amount"]),
+        run: |p, v| {
+            let amount = model::check_money(int_param(v, "amount")?)?;
+            p.task_mut(id_param(v)?)?.accounting = amount;
             Ok(())
         },
     },
@@ -1261,6 +1521,36 @@ const COMMANDS: &[CommandSpec] = &[
             Ok(())
         },
     },
+    CommandSpec {
+        id: "view.setPlanColumns",
+        label: "Plan Columns",
+        effect: Effect::Edit,
+        schema: || {
+            let names: Vec<&str> = model::PlanColumn::ALL.iter().map(|c| c.name()).collect();
+            object(
+                json!({"hidden": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": names},
+                    "maxItems": MAX_PLAN_COLUMN_NAMES,
+                    "description": "replace the hidden built-in Plan columns by heading (any case). Empty shows all. ID, Done, Task Name, Start and Finish always remain shown; repeats count once. Saved with the project and undoable; independent of view.setColumns and custom columns",
+                }}),
+                &["hidden"],
+            )
+        },
+        run: |p, v| {
+            let list =
+                v.get("hidden").and_then(Value::as_array).ok_or_else(|| CmdError::Params("`hidden` (a list of Plan headings) is required".into()))?;
+            if list.len() > MAX_PLAN_COLUMN_NAMES {
+                return Err(CmdError::Params(format!("`hidden` lists more than {MAX_PLAN_COLUMN_NAMES} headings")));
+            }
+            let names = list
+                .iter()
+                .map(|n| n.as_str().ok_or_else(|| CmdError::Params("`hidden` holds Plan headings, e.g. \"% Complete\"".into())))
+                .collect::<Result<Vec<_>, _>>()?;
+            p.hidden_plan_columns = model::HiddenPlanColumns::from_names(names)?;
+            Ok(())
+        },
+    },
     // Undo, redo, import and export are handled by `Session::run`; they're here for their metadata.
     CommandSpec { id: "edit.undo", label: "Undo", effect: Effect::Edit, schema: no_params, run: |_, _| Ok(()) },
     CommandSpec { id: "edit.redo", label: "Redo", effect: Effect::Edit, schema: no_params, run: |_, _| Ok(()) },
@@ -1398,6 +1688,88 @@ mod tests {
         v["columns"] = json!(["Finish", "Sparkle", 7, "Finish", "Cost"]);
         let newer = Session::load_json(&v.to_string()).unwrap();
         assert_eq!(newer.project.columns.shown(), &[Column::Finish, Column::Cost]);
+    }
+
+    #[test]
+    fn plan_columns_hide_and_show_without_hiding_mandatory_columns() {
+        use model::PlanColumn;
+        let mut s = sample();
+        assert!(s.project.hidden_plan_columns.is_empty());
+
+        s.run("view.setPlanColumns", &json!({"hidden": ["% Complete", "Accounting"]})).unwrap();
+        assert!(s.project.plan_column_hidden(PlanColumn::PercentComplete));
+        assert!(s.project.plan_column_hidden(PlanColumn::Accounting));
+        assert!(!s.project.plan_column_hidden(PlanColumn::TaskName));
+        assert!(!s.project.plan_column_hidden(PlanColumn::Start));
+        let round = Session::load_json(&s.save_json().unwrap()).unwrap();
+        assert_eq!(round.project.hidden_plan_columns, s.project.hidden_plan_columns);
+
+        // Sending a new complete list shows a previously hidden column again. Mandatory names are
+        // accepted for forwards-compatible callers but never enter the saved hidden list.
+        s.run("view.setPlanColumns", &json!({"hidden": ["ID", "Done", "Task Name", "Start", "Finish", "Accounting"]})).unwrap();
+        assert!(!s.project.plan_column_hidden(PlanColumn::PercentComplete));
+        assert!(s.project.plan_column_hidden(PlanColumn::Accounting));
+        assert_eq!(s.project.hidden_plan_columns.hidden(), &[PlanColumn::Accounting]);
+
+        let before = s.project.clone();
+        let err = s.run("view.setPlanColumns", &json!({"hidden": ["Future column"]})).unwrap_err().to_string();
+        assert!(err.contains("not a Plan column"), "{err}");
+        assert_eq!(s.project, before);
+        assert!(s.run("view.setPlanColumns", &json!({"hidden": "Accounting"})).is_err());
+        assert!(commands().iter().any(|command| command.id == "view.setPlanColumns"));
+    }
+
+    #[test]
+    fn plan_columns_are_undoable_independent_and_strict() {
+        use model::PlanColumn;
+        let mut s = sample();
+        s.run("view.setColumns", &json!({"columns": ["Duration"]})).unwrap();
+        let before = s.project.clone();
+        s.run("view.setPlanColumns", &json!({"hidden": [" accounting ", "Accounting", "PLANNED FINISH", "Late, days"]})).unwrap();
+        assert_eq!(s.project.columns, before.columns);
+        assert_eq!(s.project.hidden_plan_columns.hidden(), &[PlanColumn::PlannedFinish, PlanColumn::LateDays, PlanColumn::Accounting]);
+        let after = s.project.clone();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.project, after);
+        for junk in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"hidden": null}),
+            json!({"hidden": 7}),
+            json!({"hidden": ["Accounting", 7]}),
+            json!({"hidden": [false]}),
+            json!({"hidden": [null]}),
+            json!({"hidden": [{}]}),
+            json!({"hidden": [[]]}),
+            json!({"hidden": ["Accounting", "Future column"]}),
+            json!({"hidden": [], "columns": []}),
+            json!({"hidden": vec!["Accounting"; MAX_PLAN_COLUMN_NAMES + 1]}),
+        ] {
+            assert!(s.run("view.setPlanColumns", &junk).is_err(), "{junk}");
+            assert_eq!(s.project, after, "{junk}");
+        }
+        s.run("view.setPlanColumns", &json!({"hidden": []})).unwrap();
+        assert!(s.project.hidden_plan_columns.is_empty());
+        assert_eq!(s.project.columns, before.columns);
+    }
+
+    #[test]
+    fn saved_plan_columns_tolerate_newer_and_hostile_items() {
+        use model::PlanColumn;
+        let s = sample();
+        let mut saved: Value = serde_json::from_str(&s.save_json().unwrap()).unwrap();
+        assert!(saved.get("hidden_plan_columns").is_none());
+        assert_eq!(Session::load_json(&saved.to_string()).unwrap().project, s.project);
+        saved["hidden_plan_columns"] =
+            json!(["ID", "Done", "Task Name", "Start", "Finish", "Future column", 7, null, {}, [], "% Complete", "Accounting", "Accounting"]);
+        let round = Session::load_json(&saved.to_string()).unwrap();
+        assert_eq!(round.project.hidden_plan_columns.hidden(), &[PlanColumn::PercentComplete, PlanColumn::Accounting]);
+        let saved: Value = serde_json::from_str(&round.save_json().unwrap()).unwrap();
+        assert_eq!(saved["hidden_plan_columns"], json!(["% Complete", "Accounting"]));
+        assert_eq!(Session::load_json(&saved.to_string()).unwrap().project, round.project);
     }
 
     #[test]
@@ -1651,6 +2023,92 @@ mod tests {
         assert_eq!(s.project.resource_names(TaskId(7)), "Removals crew[250%], Priya Shah, Travel[£150.00]");
     }
 
+    #[test]
+    fn task_done_and_accounting_round_trip_and_undo_without_changing_schedule_or_costs() {
+        let mut s = sample();
+        let before = s.project.clone();
+        let dates = s.schedule.clone();
+        let costs = s.project.cost_by_task();
+        let old_json = s.save_json().unwrap();
+        let old = Session::load_json(&old_json).unwrap();
+        assert!(old.project.tasks.iter().all(|t| !t.done && t.accounting == 0));
+        let v: Value = serde_json::from_str(&old_json).unwrap();
+        assert!(v["tasks"].as_array().unwrap().iter().all(|t| t.get("done").is_none() && t.get("accounting").is_none()));
+
+        s.run("task.setDone", &json!({"id": 4, "done": true})).unwrap();
+        s.run("task.setAccounting", &json!({"id": 4, "amount": model::MAX_MONEY})).unwrap();
+        assert!(s.project.task(TaskId(4)).unwrap().done);
+        assert_eq!(s.project.task(TaskId(4)).unwrap().accounting, model::MAX_MONEY);
+        assert_eq!(s.schedule, dates);
+        assert_eq!(s.project.cost_by_task(), costs);
+        assert_eq!(Session::load_json(&s.save_json().unwrap()).unwrap().project, s.project);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project.task(TaskId(4)).unwrap().accounting, 0);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        s.run("edit.redo", &json!({})).unwrap();
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.project.task(TaskId(4)).unwrap().accounting, model::MAX_MONEY);
+        s.run("task.setDone", &json!({"id": 4, "done": false})).unwrap();
+        s.run("task.setAccounting", &json!({"id": 4, "amount": 0})).unwrap();
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn task_done_and_accounting_reject_invalid_commands_and_files_atomically() {
+        let mut s = sample();
+        let before = s.project.clone();
+        for (command, key) in [("task.setDone", "done"), ("task.setAccounting", "amount")] {
+            for bad in [Value::Null, json!("1"), json!(1.5), json!([]), json!({}), json!(-1), json!(i64::MAX), json!(u64::MAX)] {
+                let mut params = json!({"id": 4});
+                params[key] = bad;
+                assert!(s.run(command, &params).is_err(), "{command}: {params}");
+                assert_eq!(s.project, before);
+            }
+        }
+        for (command, params) in [
+            ("task.setDone", json!({"id": 99, "done": true})),
+            ("task.setDone", json!({"id": 4, "done": 1})),
+            ("task.setAccounting", json!({"id": 99, "amount": 1})),
+            ("task.setAccounting", json!({"id": 4, "amount": true})),
+            ("task.setAccounting", json!({"id": 4, "amount": model::MAX_MONEY + 1})),
+        ] {
+            assert!(s.run(command, &params).is_err());
+            assert_eq!(s.project, before);
+        }
+        assert!(!s.can_undo());
+        let saved: Value = serde_json::from_str(&s.save_json().unwrap()).unwrap();
+        for bad in [json!(-1), json!(model::MAX_MONEY + 1), json!(1.5), json!("1"), Value::Null] {
+            let mut v = saved.clone();
+            v["tasks"][0]["accounting"] = bad;
+            assert!(Session::load_json(&v.to_string()).is_err());
+        }
+        let mut v = saved;
+        v["tasks"][0]["done"] = json!(1);
+        assert!(Session::load_json(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn accounting_currency_conversion_rounds_half_even_and_rolls_back_overflow() {
+        let mut s = sample();
+        s.run("task.setAccounting", &json!({"id": 4, "amount": 1250})).unwrap();
+        s.run("task.setAccounting", &json!({"id": 5, "amount": 1350})).unwrap();
+        s.run("project.setOptions", &json!({"currency": "EUR"})).unwrap();
+        assert_eq!(s.project.task(TaskId(4)).unwrap().accounting, 1250);
+        s.run("project.setOptions", &json!({"currency": "JPY"})).unwrap();
+        assert_eq!(s.project.task(TaskId(4)).unwrap().accounting, 12);
+        assert_eq!(s.project.task(TaskId(5)).unwrap().accounting, 14);
+        s.run("project.setOptions", &json!({"currency": "BHD"})).unwrap();
+        assert_eq!(s.project.task(TaskId(4)).unwrap().accounting, 12_000);
+        s.run("task.setAccounting", &json!({"id": 4, "amount": model::MAX_MONEY})).unwrap();
+        let before = s.project.clone();
+        let currency = model::Currency::new("XTS", None, Some(4)).unwrap();
+        assert!(s.project.set_currency(currency).is_err());
+        assert_eq!(s.project, before, "model conversion is atomic too");
+        assert!(s.run("project.setOptions", &json!({"currencyDigits": 4})).is_err());
+        assert_eq!(s.project, before);
+    }
+
     /// The sample's costs to the penny, worked by hand: Priya £45.00/hr, Tom £52.50/hr, the
     /// removals crew £38.00/hr and £150.00 a use, packing boxes £2.50 each, travel £150.00.
     #[test]
@@ -1779,10 +2237,23 @@ mod tests {
                 "defaultTaskType": "Fixed Work", "newTasksEffortDriven": true, "assignmentUnitsAs": "Decimal"}),
             ],
             "project.setStart" => vec![json!({"date": "2026-11-09"})],
+            "task.setStart" => vec![json!({"id": 1, "date": "2026-10-19"})],
+            "task.setFinish" => vec![json!({"id": 1, "date": "2026-11-13"})],
+            "task.link" => vec![json!({"ids": [1, 6]})],
+            "task.unlink" => vec![json!({"ids": [2]})],
             "task.setPredecessors" => vec![json!({"id": 5, "text": "1FS+2d, 2SS-4h"})],
             "task.indent" => vec![json!({"ids": [5]})],
             "task.outdent" => vec![json!({"ids": [3]})],
-            "task.setFixedCost" => vec![json!({"id": 1, "amount": 2500})],
+            "task.setFixedCost" | "task.setAccounting" => vec![json!({"id": 1, "amount": 2500})],
+            "task.setDone" => vec![json!({"id": 1, "done": true})],
+            "task.setPercentComplete" => vec![json!({"id": 1, "percent": 45})],
+            "column.add" => vec![json!({"name": "Risk"})],
+            "column.rename" => vec![json!({"column": 1, "name": "Risk"})],
+            "column.delete" => vec![json!({"column": 1})],
+            "task.setCustomValue" => vec![json!({"id": 1, "column": 1, "value": "High"})],
+            "baseline.remember" => vec![json!({"replace": true})],
+            "baseline.clear" => vec![json!({})],
+            "view.setPlanColumns" => vec![json!({"hidden": ["Accounting", "% Complete"]})],
             "task.setConstraint" => vec![json!({"id": 4, "type": "ALAP"}), json!({"id": 5, "type": "SNET", "date": "2026-11-09"})],
             "calendar.setWorkingTimes" => vec![
                 json!({"weekday": "Tue", "times": ["9:00-12:00", "13:00-16:00"]}),
@@ -1830,6 +2301,7 @@ mod tests {
     /// project calendar again), and a levelling delay on task 4 (to clear).
     fn hostile_base() -> Session {
         let mut s = sample();
+        s.run("column.add", &json!({"name": "Owner"})).unwrap();
         for (id, params) in [
             ("task.indent", json!({"ids": [3]})),
             ("calendar.addException", json!({"date": "2026-11-05"})),
@@ -1839,6 +2311,8 @@ mod tests {
         ] {
             assert!(s.run(id, &params).is_ok(), "{id} {params}");
         }
+        s.run("baseline.remember", &json!({})).unwrap();
+        s.run("task.setFixedCost", &json!({"id": 1, "amount": 1})).unwrap();
         s
     }
 
@@ -1943,5 +2417,74 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), ids.len(), "a command id is registered twice");
+    }
+
+    /// A start before the project's takes: the project start moves back and the other tasks stay
+    /// on their days, all in one undo step.
+    #[test]
+    fn a_start_before_the_project_start_moves_only_that_task() {
+        let mut s = Session::new(Project::new("P", Date::from_ymd(2026, 12, 7).unwrap()));
+        s.run("task.add", &json!({"name": "A"})).unwrap();
+        s.run("task.add", &json!({"name": "B"})).unwrap();
+        let before = s.project.clone();
+        s.run("task.setStart", &json!({"id": 2, "date": "2026-12-01"})).unwrap();
+        let start = |s: &Session, id| s.schedule.as_ref().unwrap().tasks[&TaskId(id)].start.to_string();
+        assert_eq!((start(&s, 1), start(&s, 2)), ("2026-12-07".to_owned(), "2026-12-01".to_owned()));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        // A linked task may be given a day before what it waits for ends.
+        s.run("task.setPredecessors", &json!({"id": 2, "text": "1"})).unwrap();
+        s.run("task.setStart", &json!({"id": 2, "date": "2026-12-07"})).unwrap();
+        assert_eq!(start(&s, 2), "2026-12-07");
+    }
+
+    #[test]
+    fn a_typed_finish_follows_the_calendar_and_linking_is_one_step() {
+        let mut s = Session::new(Project::new("P", Date::from_ymd(2026, 12, 7).unwrap()));
+        for name in ["A", "B", "C"] {
+            s.run("task.add", &json!({"name": name})).unwrap();
+        }
+        let dates = |s: &Session, id| s.schedule.as_ref().unwrap().tasks[&TaskId(id)].finish.to_string();
+        s.run("task.setFinish", &json!({"id": 1, "date": "2026-12-15"})).unwrap();
+        assert_eq!(dates(&s, 1), "2026-12-15");
+        assert_eq!(s.project.task(TaskId(1)).unwrap().duration, 7 * 480);
+        // The same date again changes nothing, a milestone included.
+        s.run("task.setDuration", &json!({"id": 2, "duration": 0})).unwrap();
+        s.run("task.setFinish", &json!({"id": 2, "date": "2026-12-07"})).unwrap();
+        assert_eq!(s.project.task(TaskId(2)).unwrap().duration, 0);
+        let before = s.project.clone();
+        s.run("task.link", &json!({"ids": [1, 2, 3]})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        // A loop refuses the whole chain.
+        assert!(s.run("task.link", &json!({"ids": [1, 2, 1]})).is_err());
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn large_undo_history_shares_preserved_xml_and_stays_bounded() {
+        use std::sync::Arc;
+        use std::time::Instant;
+        let mut project = Project::new("Large", Date::from_ymd(2026, 1, 5).unwrap());
+        for n in 0..1_500 {
+            project.add_task(format!("Task {n}"), 480).unwrap();
+        }
+        let xml: Arc<str> = Arc::from(format!("<Notes>{}</Notes>", "x".repeat(7_500_000)));
+        project.mspdi.project.elements.push(model::PreservedElement { name: "Notes".into(), xml: xml.clone(), order: 0 });
+        let mut s = Session::new(project);
+        for n in 0..201 {
+            s.run("task.rename", &json!({"id": 1, "name": format!("Edit {n}")})).unwrap();
+        }
+        assert_eq!(s.undo.len(), UNDO_DEPTH);
+        assert!(s.undo.iter().all(|snapshot| Arc::ptr_eq(&snapshot.mspdi.project.elements[0].xml, &xml)));
+        let started = Instant::now();
+        let json = s.save_json().unwrap();
+        println!(
+            "1500-task preserved-data measure: json={} bytes, save_json={} ms, snapshots={}, shared_xml_strong_count={}, extra_xml_bytes_per_snapshot=0",
+            json.len(),
+            started.elapsed().as_millis(),
+            s.undo.len(),
+            Arc::strong_count(&xml)
+        );
     }
 }

@@ -14,6 +14,10 @@
 //! sample, headless screenshots) nothing is written.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
 use std::time::Duration;
 
 use projectcraft_engine::Session;
@@ -38,7 +42,7 @@ pub fn recovery_path(file: &Path) -> PathBuf {
 }
 
 /// Autosave and recovery-copy state. Absent from an [`App`] that keeps nothing.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Keeper {
     autosave: bool,
     autosave_changed: bool,
@@ -54,6 +58,23 @@ pub(crate) struct Keeper {
     written: Option<PathBuf>,
     /// A recovery copy waiting for the owner's Restore / Discard.
     pub(crate) offer: Option<PathBuf>,
+    /// JSON serialization in flight; the egui thread only does the final atomic write.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<SaveJob>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum SaveKind {
+    Autosave,
+    Recovery(Duration),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SaveJob {
+    target: PathBuf,
+    snapshot: Project,
+    kind: SaveKind,
+    result: Receiver<Result<String, String>>,
 }
 
 impl App {
@@ -117,11 +138,21 @@ impl App {
         k.recovery_of = None;
         k.recovery_at = None;
         k.autosave_from = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Dropping the receiver makes an obsolete worker harmless: it can finish encoding,
+            // but it can no longer replace a file belonging to a newer project.
+            k.pending = None;
+        }
     }
 
     /// Runs autosave and the recovery copy when they're due. `now` is the time since any fixed
     /// point (the shell passes time since start).
     pub fn tick(&mut self, now: Duration) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.finish_save() {
+            return;
+        }
         let dirty = self.is_dirty();
         let Some(k) = &mut self.keeper else {
             return;
@@ -138,8 +169,18 @@ impl App {
         let autosave_due = k.autosave && now.saturating_sub(since) >= AUTOSAVE_EVERY;
         let recovery_due =
             k.recovery_of.as_ref() != Some(&self.session.project) && k.recovery_at.is_none_or(|t| now.saturating_sub(t) >= RECOVERY_EVERY);
+        #[cfg(not(target_arch = "wasm32"))]
+        if k.pending.is_some() {
+            return;
+        }
         if autosave_due && let Some(path) = self.path.clone() {
             k.autosave_from = Some(now);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.start_save(path, SaveKind::Autosave);
+                return;
+            }
+            #[cfg(target_arch = "wasm32")]
             match self.write_file(&path) {
                 Ok(()) => {
                     self.status = i18n::fmt(tl!("Autosaved {path}"), &[("path", &path.display().to_string())]);
@@ -167,22 +208,119 @@ impl App {
             return;
         };
         let result = target.parent().filter(|d| !d.as_os_str().is_empty()).map_or(Ok(()), projectcraft_engine::create_private_dir_all);
-        let result = result.map_err(|e| e.to_string()).and_then(|()| self.session.save_copy_to(&target).map_err(|e| e.to_string()));
-        let Some(k) = &mut self.keeper else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(e) = result {
+            if let Some(k) = &mut self.keeper {
+                k.recovery_at = Some(now);
+            }
+            self.status = i18n::fmt(tl!("Couldn't write the recovery copy: {error}"), &[("error", &e.to_string())]);
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(k) = &mut self.keeper {
+                k.recovery_at = Some(now);
+            }
+            self.start_save(target, SaveKind::Recovery(now));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let result = result.map_err(|e| e.to_string()).and_then(|()| self.session.save_copy_to(&target).map_err(|e| e.to_string()));
+            let Some(k) = &mut self.keeper else {
+                return;
+            };
+            k.recovery_at = Some(now);
+            match result {
+                Ok(()) => {
+                    // Best effort and silent: the recovery copy is ProjectCraft's own file.
+                    let _ = projectcraft_engine::sweep_stale_temps(&target);
+                    k.recovery_of = Some(self.session.project.clone());
+                    if let Some(old) = k.written.replace(target.clone()).filter(|old| *old != target) {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+                Err(e) => self.status = i18n::fmt(tl!("Couldn't write the recovery copy: {error}"), &[("error", &e)]),
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_save(&mut self, target: PathBuf, kind: SaveKind) {
+        let snapshot = self.session.project.clone();
+        let worker_snapshot = snapshot.clone();
+        let (sender, result) = channel();
+        thread::spawn(move || {
+            let result = Session::save_project_json(&worker_snapshot).map_err(|e| e.to_string());
+            let _ = sender.send(result);
+        });
+        if let Some(k) = &mut self.keeper {
+            k.pending = Some(SaveJob { target, snapshot, kind, result });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_save(&mut self) -> bool {
+        let Some(job) = self.keeper.as_mut().and_then(|k| k.pending.take()) else {
+            return false;
         };
-        k.recovery_at = Some(now);
-        match result {
-            Ok(()) => {
-                // Best effort and silent: the recovery copy is ProjectCraft's own file.
-                let _ = projectcraft_engine::sweep_stale_temps(&target);
-                k.recovery_of = Some(self.session.project.clone());
-                if let Some(old) = k.written.replace(target.clone()).filter(|old| *old != target) {
-                    let _ = std::fs::remove_file(old);
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                if let Some(k) = &mut self.keeper {
+                    k.pending = Some(job);
+                }
+                return false;
+            }
+            Err(TryRecvError::Disconnected) => Err("autosave worker stopped".to_owned()),
+        };
+        let text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = i18n::fmt(tl!("Couldn't serialize the project: {error}"), &[("error", &error)]);
+                return true;
+            }
+        };
+        let current_target = match job.kind {
+            SaveKind::Autosave => self.path.as_ref() == Some(&job.target),
+            SaveKind::Recovery(_) => self.recovery_target().as_ref() == Some(&job.target),
+        };
+        if !current_target {
+            return true;
+        }
+        let keep_backup = matches!(job.kind, SaveKind::Autosave);
+        if let Err(e) = Session::write_serialized(&job.target, &text, keep_backup) {
+            match job.kind {
+                SaveKind::Autosave => self.status = i18n::fmt(tl!("Couldn't autosave: {error}"), &[("error", &e.to_string())]),
+                SaveKind::Recovery(_) => self.status = i18n::fmt(tl!("Couldn't write the recovery copy: {error}"), &[("error", &e.to_string())]),
+            }
+            return true;
+        }
+        match job.kind {
+            SaveKind::Autosave => {
+                self.status = i18n::fmt(tl!("Autosaved {path}"), &[("path", &job.target.display().to_string())]);
+                self.sweep_temps(&job.target);
+                if self.session.project == job.snapshot {
+                    self.saved = job.snapshot;
+                    self.unsaved_import = false;
+                    self.drop_recovery();
                 }
             }
-            Err(e) => self.status = i18n::fmt(tl!("Couldn't write the recovery copy: {error}"), &[("error", &e)]),
+            SaveKind::Recovery(now) => {
+                if self.is_dirty() && self.session.project == job.snapshot {
+                    if let Some(k) = &mut self.keeper {
+                        k.recovery_at = Some(now);
+                        k.recovery_of = Some(job.snapshot);
+                        if let Some(old) = k.written.replace(job.target.clone()).filter(|old| *old != job.target) {
+                            let _ = std::fs::remove_file(old);
+                        }
+                    }
+                    let _ = projectcraft_engine::sweep_stale_temps(&job.target);
+                } else {
+                    let _ = std::fs::remove_file(job.target);
+                }
+            }
         }
+        true
     }
 
     /// Restore: the recovery copy becomes the open project, as unsaved changes. Read as hostile
@@ -305,18 +443,37 @@ mod tests {
         std::fs::File::options().write(true).open(path).unwrap().set_modified(base + S(secs)).unwrap();
     }
 
+    /// Native autosave serialization is deliberately asynchronous; let its worker finish without
+    /// making production `tick` wait on the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settle(a: &mut App, now: Duration) {
+        for _ in 0..100 {
+            a.tick(now);
+            if a.keeper.as_ref().is_none_or(|k| k.pending.is_none()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("autosave worker did not finish");
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn settle(a: &mut App, now: Duration) {
+        a.tick(now);
+    }
+
     #[test]
     fn autosave_saves_every_two_minutes_and_keeps_undo() {
         let dir = tmp("autosave");
         let file = dir.join("plan.projectcraft");
         let mut a = app_with_file(&dir, true);
-        a.tick(S(0));
+        settle(&mut a, S(0));
         a.run("task.add", json!({"name": "One"}));
-        a.tick(S(10));
-        a.tick(S(129));
+        settle(&mut a, S(10));
+        settle(&mut a, S(129));
         assert!(a.is_dirty(), "not yet two minutes since the change");
         assert_eq!(Session::open(&file).unwrap().project.tasks.len(), 0);
-        a.tick(S(130));
+        settle(&mut a, S(130));
         assert!(!a.is_dirty());
         assert!(a.status.contains("Autosaved"), "{}", a.status);
         assert_eq!(Session::open(&file).unwrap().project.tasks.len(), 1);
@@ -334,16 +491,16 @@ mod tests {
         let file = dir.join("plan.projectcraft");
         let mut a = app_with_file(&dir, false);
         a.run("task.add", json!({}));
-        a.tick(S(0));
-        a.tick(S(1000));
+        settle(&mut a, S(0));
+        settle(&mut a, S(1000));
         assert!(a.is_dirty());
         assert!(recovery_path(&file).exists());
 
         let mut u = App::new(Session::new(project("New")), None);
         u.keep_recovery(Some(dir.join("data")), true);
         u.run("task.add", json!({}));
-        u.tick(S(0));
-        u.tick(S(1000));
+        settle(&mut u, S(0));
+        settle(&mut u, S(1000));
         assert!(u.is_dirty(), "no file to autosave to");
         let copy = dir.join("data").join(UNTITLED_RECOVERY);
         assert_eq!(Session::open(&copy).unwrap().project.tasks.len(), 1);
@@ -366,25 +523,25 @@ mod tests {
         let dir = tmp("copy");
         let copy = recovery_path(&dir.join("plan.projectcraft"));
         let mut a = app_with_file(&dir, true);
-        a.tick(S(0));
+        settle(&mut a, S(0));
         assert!(!copy.exists(), "nothing written while clean");
         a.run("task.add", json!({"name": "One"}));
-        a.tick(S(1));
+        settle(&mut a, S(1));
         assert_eq!(Session::open(&copy).unwrap().project.tasks.len(), 1, "written as soon as dirty");
         a.run("task.add", json!({"name": "Two"}));
-        a.tick(S(30));
+        settle(&mut a, S(30));
         assert_eq!(Session::open(&copy).unwrap().project.tasks.len(), 1, "not again within 30 s");
-        a.tick(S(31));
+        settle(&mut a, S(31));
         assert_eq!(Session::open(&copy).unwrap().project.tasks.len(), 2);
         assert!(!dir.join("plan.projectcraft.recovery.bak").exists());
         // Undone back to the file: clean, so the copy is stale and goes.
         a.run("edit.undo", json!({}));
         a.run("edit.undo", json!({}));
-        a.tick(S(32));
+        settle(&mut a, S(32));
         assert!(!copy.exists());
         // Dirty again, then a clean close (Don't Save) deletes it.
         a.run("task.add", json!({}));
-        a.tick(S(100));
+        settle(&mut a, S(100));
         assert!(copy.exists());
         a.closing = true;
         a.intercept_close(&egui::Context::default());
@@ -409,7 +566,7 @@ mod tests {
         a.keep_recovery(None, true);
         a.open_path(&file);
         assert!(a.recovery_offered());
-        a.tick(S(0));
+        settle(&mut a, S(0));
         a.tick(S(1000));
         assert!(copy.exists(), "nothing touches an offered copy");
         // Restore.
@@ -488,12 +645,12 @@ mod tests {
         a.run("task.add", json!({}));
         a.tick(S(0));
         assert!(a.status.contains("Couldn't write the recovery copy"), "{}", a.status);
-        a.tick(S(120));
+        settle(&mut a, S(120));
         assert!(a.status.contains("Couldn't autosave"), "{}", a.status);
         assert!(a.is_dirty() && a.session.can_undo());
-        a.tick(S(121));
+        settle(&mut a, S(121));
         a.path = None;
-        a.tick(S(200));
+        settle(&mut a, S(200));
         assert!(a.status.contains("Couldn't write the recovery copy"), "{}", a.status);
     }
 

@@ -1,5 +1,5 @@
 //! CSV export: the task sheet as a spreadsheet opens it. The heading row is `ID`, `Task Name` and
-//! the sheet's shown columns, left to right as the column chooser has them, with their headings;
+//! the sheet's shown built-in columns, left to right as the column chooser has them, with their headings;
 //! each row is a task, every cell exactly as the sheet shows it ([`SheetText`]). A plan with
 //! summary tasks gets an `Outline Level` column last, since a CSV can't indent a name.
 //!
@@ -33,6 +33,7 @@ pub(crate) fn export(p: &Project, schedule: Option<&Schedule>) -> String {
     out.push(BOM);
     let mut headings = vec!["ID", "Task Name"];
     headings.extend(columns.iter().map(|c| c.name()));
+    headings.extend(p.custom_columns.iter().map(|c| c.name.as_str()));
     if outline {
         headings.push("Outline Level");
     }
@@ -44,6 +45,9 @@ pub(crate) fn export(p: &Project, schedule: Option<&Schedule>) -> String {
         for &c in columns {
             let text = sheet.cell(row, c);
             cells.push(if c == Column::ResourceNames { guard(text) } else { Cow::Owned(text) });
+        }
+        for column in &p.custom_columns {
+            cells.push(guard(sheet.custom_cell(row, column.id)));
         }
         if outline {
             cells.push(Cow::Owned(sheet.level(row).to_string()));

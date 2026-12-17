@@ -298,7 +298,8 @@ fn no_date_lines_when_the_dates_agree() {
 fn date_lines_are_bounded() {
     // Every task's file dates are a year out: one line each up to the cap, then one more line.
     let tasks: Vec<T> = (1..=1_500).map(|n| t(n, "T", "PT8H").dates("2027-01-05T08:00:00", "2027-01-05T17:00:00")).collect();
-    let i = mspdi(&file(&tasks)).unwrap();
+    let text = file(&tasks).replace("</Task>", "<ConstraintType>2</ConstraintType><ConstraintDate>2026-01-05</ConstraintDate></Task>");
+    let i = mspdi(&text).unwrap();
     let d = lines(&i, "Start and finish");
     assert_eq!(d.len(), 1_001);
     assert_eq!(d[1_000].place, "500 more tasks");

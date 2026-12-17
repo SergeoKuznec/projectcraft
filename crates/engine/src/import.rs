@@ -27,14 +27,20 @@ impl Session {
     /// is CSV. A CSV has no project name: the file's is used.
     pub fn import_file(path: &Path, format: Option<Format>) -> Result<Session, CmdError> {
         let io = |e: io::Error| CmdError::Io(format!("{}: {e}", path.display()));
+        let converted = crate::mpp::is_mpp(path);
         let mut bytes = Vec::new();
-        File::open(path).and_then(|f| f.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)).map_err(io)?;
+        if converted {
+            File::open(path).map_err(io)?;
+            bytes = crate::mpp::to_xml(path, MAX_IMPORT_BYTES as u64).map_err(|e| CmdError::Io(format!("{}: {e}", path.display())))?;
+        } else {
+            File::open(path).and_then(|f| f.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)).map_err(io)?;
+        }
         let by_name = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
             Some("xml") => Some(Format::Mspdi),
             Some("csv") => Some(Format::Csv),
             _ => None,
         };
-        let format = format.or_else(|| interchange::detect(&bytes)).or(by_name).ok_or_else(|| {
+        let format = format.filter(|_| !converted).or_else(|| interchange::detect(&bytes)).or(by_name).ok_or_else(|| {
             CmdError::Io(format!("{}: not a file ProjectCraft can import (it imports Microsoft Project XML and CSV)", path.display()))
         })?;
         let mut s = Session::import(format, &bytes).map_err(|e| CmdError::Io(format!("{}: {e}", path.display())))?;

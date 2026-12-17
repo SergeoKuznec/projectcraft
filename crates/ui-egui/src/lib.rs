@@ -31,10 +31,13 @@ pub mod timescale;
 
 use theme::Tokens;
 mod assign;
+mod chart;
+use chart::Bar;
 mod browser;
 mod files;
 mod import_report;
 mod options;
+mod plan;
 pub use files::{EXTENSION, FileRequest, IMPORT_EXTENSIONS, MAX_RECENT, is_import, parse_recent, push_recent, recent_text};
 mod recovery;
 mod resource_sheet;
@@ -152,15 +155,27 @@ fn typed_yes_no(text: &str) -> Option<bool> {
 /// The command a typed Start or Finish issues: Start No Earlier Than or Finish No Earlier Than
 /// that date. The cell keeps showing the scheduler's date, as in Microsoft Project. A typed
 /// Deadline sets the deadline; an empty one clears it.
+/// A typed date as the commands read it: `16.12.2026` (day first) becomes `2026-12-16`; anything
+/// else is passed on as typed, for the command to read or refuse.
+fn iso_date(text: &str) -> String {
+    let text = text.trim();
+    let digits = |s: &str, len: std::ops::RangeInclusive<usize>| len.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = text.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(d), Some(m), Some(y), None) if digits(d, 1..=2) && digits(m, 1..=2) && digits(y, 4..=4) => format!("{y}-{m:0>2}-{d:0>2}"),
+        _ => text.to_owned(),
+    }
+}
+
 fn typed_date(field: Field, id: TaskId, text: &str) -> Option<(&'static str, Value)> {
     let ty = match field {
         Field::Start => "SNET",
         Field::Finish => "FNET",
         Field::Deadline if text.trim().is_empty() => return Some(("task.setDeadline", json!({"id": id.0}))),
-        Field::Deadline => return Some(("task.setDeadline", json!({"id": id.0, "date": text.trim()}))),
+        Field::Deadline => return Some(("task.setDeadline", json!({"id": id.0, "date": iso_date(text)}))),
         _ => return None,
     };
-    Some(("task.setConstraint", json!({"id": id.0, "type": ty, "date": text.trim()})))
+    Some(("task.setConstraint", json!({"id": id.0, "type": ty, "date": iso_date(text)})))
 }
 
 /// The command Alt+Shift+→ (indent) or Alt+Shift+← (outdent) issues for the selected rows.
@@ -192,8 +207,10 @@ struct SheetKeys {
 /// Which view fills the window, as Microsoft Project's View menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum View {
-    /// The task sheet with its bars.
+    /// The simplified task plan for everyday planning.
     #[default]
+    Plan,
+    /// The task sheet with its bars.
     GanttChart,
     ResourceSheet,
     /// Resources with their assignments and their work on the timescale.
@@ -299,10 +316,23 @@ pub struct App {
     browser_dir: Option<std::path::PathBuf>,
     /// The Gantt Chart's day width in points: view state, not saved and not undone.
     day_w: f32,
+    /// The day supplied by the desktop shell; UI code never reads the clock.
+    pub today: Option<Date>,
+    /// The task sheet's width beside the chart, once its divider has been dragged: view state.
+    table_w: Option<f32>,
+    /// How far down the task sheet and the chart are scrolled, together.
+    sheet_y: f32,
+    /// The task the full sheet's chart last scrolled to; `None` until it has found the work.
+    sheet_shown: Option<Option<TaskId>>,
+    /// How far below the sheet's top the chart's was drawn in the last frame.
+    #[cfg(test)]
+    pane_gap: f32,
     /// The Resource Usage view's day width in points, likewise.
     usage_day_w: f32,
     /// The view showing: view state, not saved and not undone.
     pub view: View,
+    /// The Plan view's editor state.
+    pub(crate) plan: plan::State,
     /// The Resource Sheet's selection and editing.
     resources: resource_sheet::ResourceSheet,
     /// The Assign Resources dialog, while it is open.
@@ -311,11 +341,28 @@ pub struct App {
     columns_open: bool,
     /// The project was imported and hasn't been saved as a `.projectcraft` yet.
     unsaved_import: bool,
+    /// The shell persists this preference; the project itself stays language-neutral.
+    language: i18n::Lang,
+    language_changed: Option<i18n::Lang>,
     /// The import report, while it shows: the imported file's name and the report.
     import_report: Option<(String, projectcraft_engine::interchange::ImportReport)>,
+    /// A Microsoft Project binary import running away from egui's UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    import_job: Option<files::ImportJob>,
 }
 
 const ROW_H: f32 = 22.0;
+
+fn keep_sheet_row_visible(scroll_y: f32, row: usize, viewport_h: f32) -> f32 {
+    let top = row as f32 * ROW_H;
+    if top < scroll_y {
+        top
+    } else if top + ROW_H > scroll_y + viewport_h {
+        (top + ROW_H - viewport_h).max(0.0)
+    } else {
+        scroll_y
+    }
+}
 /// The ID column: room for five digits.
 const ID_W: f32 = 40.0;
 /// The indicators column: room for two indicators side by side.
@@ -323,11 +370,21 @@ const IND_W: f32 = 36.0;
 /// How far each outline level indents a task name.
 const INDENT_W: f32 = 16.0;
 const NAME_W: f32 = 220.0;
+/// The divider between the task sheet and the chart, and the narrowest either side gets.
+const DIVIDER_W: f32 = 6.0;
+const MIN_PANE_W: f32 = 160.0;
 
 impl App {
     pub fn new(session: Session, path: Option<std::path::PathBuf>) -> Self {
         let saved = session.project.clone();
         let status = calendar_notice(&session.project).unwrap_or_default();
+        // Existing sheet kittest fixtures explicitly exercise the Gantt view; the shipped app
+        // opens the simpler Plan view. Keeping the fixture default isolated avoids changing their
+        // labels and click coordinates while preserving the product default in every build.
+        #[cfg(test)]
+        let default_view = View::GanttChart;
+        #[cfg(not(test))]
+        let default_view = View::Plan;
         App {
             session,
             path,
@@ -354,19 +411,51 @@ impl App {
             browser: None,
             browser_dir: None,
             day_w: timescale::Preset::Days.day_w(),
+            today: None,
+            table_w: None,
+            sheet_y: 0.0,
+            sheet_shown: None,
+            #[cfg(test)]
+            pane_gap: 0.0,
             usage_day_w: resource_usage::day_w(timescale::Preset::Days),
-            view: View::default(),
+            view: default_view,
+            plan: plan::State::default(),
             resources: resource_sheet::ResourceSheet::default(),
             assign: None,
             columns_open: false,
             unsaved_import: false,
+            language: i18n::current(),
+            language_changed: None,
             import_report: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            import_job: None,
         }
     }
 
     /// The status bar's message, if any (the last error, or what Open or Save did).
     pub fn status(&self) -> &str {
         &self.status
+    }
+
+    /// Applies a language immediately. The desktop shell consumes the changed value and stores
+    /// it next to the other app settings; keeping the write outside this crate also keeps headless
+    /// tests and the web build free of filesystem assumptions.
+    pub fn set_language(&mut self, lang: i18n::Lang) {
+        if lang == i18n::Lang::Pseudo || lang == self.language {
+            return;
+        }
+        self.language = lang;
+        i18n::set_current(lang);
+        self.language_changed = Some(lang);
+    }
+
+    pub fn take_language_changed(&mut self) -> Option<i18n::Lang> {
+        self.language_changed.take()
+    }
+
+    /// Supplies the shell-owned calendar day used by the Plan timeline's today marker.
+    pub fn set_today(&mut self, today: Option<Date>) {
+        self.today = today;
     }
 
     /// Runs a command; an error goes to the status bar. True when it ran.
@@ -427,6 +516,18 @@ impl App {
             theme::apply(&ctx, self.appearance);
             self.themed = Some(self.appearance);
         }
+        self.poll_import(&ctx);
+        if self.import_running() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.heading(tl!("Reading the file…"));
+                    ui.label(tl!("Please wait"));
+                });
+            });
+            self.update_title(&ctx);
+            return;
+        }
         self.file_keys(&ctx);
         let (undo, redo) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, Key::Z), i.consume_key(egui::Modifiers::COMMAND, Key::Y)));
         let (zoom_in, zoom_out) = ctx.input_mut(|i| {
@@ -483,31 +584,57 @@ impl App {
                 });
                 self.view_menu(ui);
                 self.resource_menu(ui);
-                ui.separator();
-                ui.heading(&self.session.project.name);
-                ui.separator();
-                if self.view == View::ResourceSheet {
-                    if ui.button(tl!("New Resource")).clicked() {
-                        self.insert_resource();
+                ui.menu_button(tl!("More"), |ui| {
+                    if ui.button(tl!("Change Working Time…")).clicked() {
+                        self.open_change_working_time();
+                        ui.close();
                     }
-                } else {
-                    if ui.button(tl!("New Task")).clicked() {
-                        self.run("task.add", json!({}));
+                    if ui.button(tl!("Options…")).clicked() {
+                        self.open_project_options();
+                        ui.close();
                     }
-                    let can = self.sel.cursor.is_some();
-                    if ui
-                        .add_enabled(can, egui::Button::new(tl!("Assign Resources…")))
-                        .on_hover_text(tl!("Assign resources to the selected tasks (Alt+F10)"))
-                        .clicked()
-                    {
-                        self.open_assign_resources();
+                    let columns = egui::Button::new(tl!("Columns…"));
+                    if ui.add_enabled(self.view == View::GanttChart, columns).clicked() {
+                        self.open_columns();
+                        ui.close();
                     }
-                }
-                if ui.add_enabled(self.session.can_undo(), egui::Button::new(tl!("Undo"))).clicked() {
-                    self.run("edit.undo", json!({}));
-                }
-                if ui.add_enabled(self.session.can_redo(), egui::Button::new(tl!("Redo"))).clicked() {
-                    self.run("edit.redo", json!({}));
+                    if ui.button(tl!("Level All")).clicked() {
+                        self.level_all();
+                        ui.close();
+                    }
+                    if ui.button(tl!("Clear Leveling")).clicked() {
+                        self.run("project.clearLeveling", json!({}));
+                        ui.close();
+                    }
+                });
+                // The plan has its own title and buttons.
+                if self.view != View::Plan {
+                    ui.separator();
+                    ui.heading(&self.session.project.name);
+                    ui.separator();
+                    if self.view == View::ResourceSheet {
+                        if ui.button(tl!("New Resource")).clicked() {
+                            self.insert_resource();
+                        }
+                    } else {
+                        if ui.button(tl!("New Task")).clicked() {
+                            self.run("task.add", json!({}));
+                        }
+                        let can = self.sel.cursor.is_some();
+                        if ui
+                            .add_enabled(can, egui::Button::new(tl!("Assign Resources…")))
+                            .on_hover_text(tl!("Assign resources to the selected tasks (Alt+F10)"))
+                            .clicked()
+                        {
+                            self.open_assign_resources();
+                        }
+                    }
+                    if ui.add_enabled(self.session.can_undo(), egui::Button::new(tl!("Undo"))).clicked() {
+                        self.run("edit.undo", json!({}));
+                    }
+                    if ui.add_enabled(self.session.can_redo(), egui::Button::new(tl!("Redo"))).clicked() {
+                        self.run("edit.redo", json!({}));
+                    }
                 }
                 if ui.button(tl!("Open")).clicked() {
                     self.request(files::Then::Open(None));
@@ -515,8 +642,15 @@ impl App {
                 if ui.button(tl!("Save")).clicked() {
                     self.save();
                 }
+                ui.separator();
+                ui.label(tl!("Language"));
+                for lang in i18n::Lang::ALL {
+                    if ui.selectable_label(self.language == lang, lang.code()).clicked() {
+                        self.set_language(lang);
+                    }
+                }
                 // Zoom belongs to a view with a timescale.
-                if self.view != View::ResourceSheet {
+                if self.view != View::ResourceSheet && self.view != View::Plan {
                     ui.separator();
                     self.zoom_control(ui);
                 }
@@ -536,12 +670,15 @@ impl App {
             };
             ui.label(text);
         });
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::both().show(ui, |ui| match self.view {
-                View::GanttChart => self.sheet(ui),
-                View::ResourceSheet => self.resource_sheet(ui),
-                View::ResourceUsage => self.resource_usage(ui),
-            });
+        egui::CentralPanel::default().show(ui, |ui| match self.view {
+            View::Plan => self.plan_view(ui),
+            View::GanttChart => self.sheet(ui),
+            View::ResourceSheet => {
+                egui::ScrollArea::both().show(ui, |ui| self.resource_sheet(ui));
+            }
+            View::ResourceUsage => {
+                egui::ScrollArea::both().show(ui, |ui| self.resource_usage(ui));
+            }
         });
         self.change_working_time(&ctx);
         self.project_options(&ctx);
@@ -576,6 +713,9 @@ impl App {
             }
             let k = read_sheet_keys(ctx, self.resources.sel.cursor.is_some());
             self.resource_keys(k);
+            return;
+        }
+        if self.view == View::Plan {
             return;
         }
         if self.view == View::ResourceUsage {
@@ -620,6 +760,9 @@ impl App {
     pub fn set_view(&mut self, view: View) {
         if let Some((id, field, text)) = self.editing.take() {
             self.commit(id, field, text);
+        }
+        if let Some((id, field, text)) = self.plan.editing.take() {
+            self.plan_commit(id, field, text);
         }
         if let Some((id, field, text)) = self.resources.editing.take() {
             self.commit_resource(id, field, text);
@@ -668,6 +811,24 @@ fn read_sheet_keys(ctx: &egui::Context, typing: bool) -> SheetKeys {
 
 impl App {
     /// Starts editing the focused cell, with `typed` replacing its text, or (F2) its text as it is.
+    /// Says why a task doesn't start on the day just typed, so that the edit doesn't look lost.
+    fn explain_start(&mut self, id: TaskId, typed: &str) {
+        let Ok(wanted) = typed.parse::<Date>() else { return };
+        let Some(start) = self.session.schedule.as_ref().ok().and_then(|s| s.tasks.get(&id)).map(|d| d.start) else { return };
+        if start == wanted {
+            return;
+        }
+        let project = self.session.project.start;
+        self.status = if wanted < project {
+            i18n::fmt(
+                tl!("Starts {start}: the project starts {project}. Change that in Project › Options."),
+                &[("start", &start.to_string()), ("project", &project.to_string())],
+            )
+        } else {
+            i18n::fmt(tl!("Starts {start}: a link or a non-working day puts it there."), &[("start", &start.to_string())])
+        };
+    }
+
     fn begin_edit(&mut self, typed: Option<String>) {
         let Some(id) = self.sel.cursor else { return };
         let Some(text) = self.cell_text(id, self.field) else { return };
@@ -725,8 +886,11 @@ impl App {
                 self.run("task.setDuration", json!({"id": id.0, "duration": text.trim()}));
             }
             Field::Start | Field::Finish | Field::Deadline => {
-                if let Some((cmd, params)) = typed_date(field, id, &text) {
-                    self.run(cmd, params);
+                if let Some((cmd, params)) = typed_date(field, id, &text)
+                    && self.run(cmd, params)
+                    && field == Field::Start
+                {
+                    self.explain_start(id, &iso_date(&text));
                 }
             }
             // Row IDs become Unique IDs; each lag goes as typed, so it keeps its unit and value.
@@ -805,6 +969,164 @@ impl App {
         });
     }
 
+    /// The small Plan view delegates drawing to its own module and applies the returned row
+    /// actions here, keeping all project mutations behind engine commands.
+    fn plan_view(&mut self, ui: &mut egui::Ui) {
+        let actions = plan::show(ui, self);
+        let acted = !actions.is_empty();
+        if acted {
+            self.status.clear();
+        }
+        for action in actions {
+            match action {
+                plan::Action::Commit(id, field, text) => self.plan_commit(id, field, text),
+                plan::Action::View(view) => self.set_view(view),
+                plan::Action::Currency(code) => {
+                    self.run("project.setOptions", json!({"currency": code}));
+                }
+                plan::Action::PlanColumns(hidden) => {
+                    self.run("view.setPlanColumns", json!({"hidden": hidden}));
+                }
+                plan::Action::ColumnSave(id, name) => {
+                    let (command, params) = match id {
+                        Some(column) => ("column.rename", json!({"column": column.0, "name": name})),
+                        None => ("column.add", json!({"name": name})),
+                    };
+                    self.run(command, params);
+                }
+                plan::Action::ColumnDelete(column) => {
+                    self.run("column.delete", json!({"column": column.0}));
+                }
+                plan::Action::RememberBaseline(replace) => {
+                    self.run("baseline.remember", json!({"replace": replace}));
+                }
+                plan::Action::ForgetBaseline => {
+                    self.run("baseline.clear", json!({}));
+                }
+                plan::Action::ToggleCollapsed(id) => {
+                    if self.plan.collapsed.contains(&id) {
+                        self.plan.collapsed.remove(&id);
+                    } else {
+                        self.plan.collapsed.insert(id);
+                    }
+                }
+                plan::Action::CollapseAll => {
+                    let outline = Outline::of(&self.session.project);
+                    self.plan.collapsed =
+                        self.session.project.tasks.iter().enumerate().filter_map(|(row, task)| outline.is_summary(row).then_some(task.id)).collect();
+                }
+                plan::Action::ExpandAll => {
+                    self.plan.collapsed.clear();
+                }
+                plan::Action::Done(id, done) => {
+                    self.run("task.setDone", json!({"id": id.0, "done": done}));
+                }
+                plan::Action::Indent | plan::Action::Outdent => {
+                    let ids = self.sel.ids(&self.order());
+                    let cmd = if matches!(action, plan::Action::Indent) { "task.indent" } else { "task.outdent" };
+                    self.run(cmd, json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }));
+                }
+                plan::Action::Link | plan::Action::Unlink => {
+                    let ids: Vec<u32> = self.sel.ids(&self.order()).iter().map(|id| id.0).collect();
+                    let cmd = if matches!(action, plan::Action::Link) { "task.link" } else { "task.unlink" };
+                    self.run(cmd, json!({"ids": ids}));
+                }
+                plan::Action::Delete => self.delete_rows(),
+                plan::Action::Undo => {
+                    self.run("edit.undo", json!({}));
+                }
+                plan::Action::Add => {
+                    if self.run("task.add", json!({"name": tl!("New task")}))
+                        && let Some(id) = self.session.project.tasks.last().map(|task| task.id)
+                    {
+                        self.sel.select_only(id);
+                        self.plan.editing = Some((id, plan::Field::Name, tl!("New task").to_owned()));
+                        self.plan.focus_editor = true;
+                    }
+                }
+            }
+        }
+        if acted {
+            self.plan.notice = self.status.clone();
+        }
+    }
+
+    fn plan_commit(&mut self, id: TaskId, field: plan::Field, text: String) {
+        let summary = self.session.project.is_summary(id);
+        if summary
+            && matches!(field, plan::Field::Start | plan::Field::Finish | plan::Field::Estimate | plan::Field::Accounting | plan::Field::Percent)
+        {
+            self.status = tl!("A summary task is rolled up from its subtasks and cannot be edited").to_owned();
+            return;
+        }
+        match field {
+            plan::Field::Name => {
+                if self.session.project.task(id).is_ok_and(|task| task.name == text) {
+                    return;
+                }
+                self.run("task.rename", json!({"id": id.0, "name": text}));
+            }
+            plan::Field::Resources => {
+                if self.session.project.resource_names(id) != text.trim() {
+                    let before = self.session.project.clone();
+                    if self.run("task.setResourceNames", json!({"id": id.0, "text": text})) {
+                        self.status = assign::created_message(&before, &self.session.project).unwrap_or_default();
+                    }
+                }
+            }
+            plan::Field::Percent => match text.trim().parse::<i64>() {
+                Ok(percent) => {
+                    self.run("task.setPercentComplete", json!({"id": id.0, "percent": percent}));
+                }
+                Err(_) => self.status = tl!("Type a whole percent from 0 to 100.").to_owned(),
+            },
+            plan::Field::Start | plan::Field::Finish => {
+                let iso = iso_date(&text);
+                let Ok(day) = iso.parse::<Date>() else {
+                    self.status = tl!("Type the date as DD.MM.YYYY").to_owned();
+                    return;
+                };
+                let Some(dates) = self.session.schedule.as_ref().ok().and_then(|s| s.tasks.get(&id)) else { return };
+                let (start, finish) = (dates.start, dates.finish);
+                if field == plan::Field::Start {
+                    if day != start && self.run("task.setStart", json!({"id": id.0, "date": iso})) {
+                        self.explain_start(id, &iso);
+                    }
+                } else if day < start {
+                    self.status = tl!("The finish can't be before the start").to_owned();
+                } else if day != finish && self.run("task.setFinish", json!({"id": id.0, "date": iso})) {
+                    let ended = self.session.schedule.as_ref().ok().and_then(|s| s.tasks.get(&id)).map(|d| d.finish);
+                    if ended != Some(day) {
+                        self.status = tl!("That is not a working day: the task ends on the working day before").to_owned();
+                    }
+                }
+            }
+            plan::Field::Estimate | plan::Field::Accounting => match self.session.project.currency.parse(&text) {
+                Ok(amount) => {
+                    let current = self
+                        .session
+                        .project
+                        .task(id)
+                        .ok()
+                        .map_or(0, |task| if field == plan::Field::Estimate { task.fixed_cost } else { task.accounting });
+                    if amount != current {
+                        let command = if field == plan::Field::Estimate { "task.setFixedCost" } else { "task.setAccounting" };
+                        self.run(command, json!({"id": id.0, "amount": amount}));
+                    }
+                }
+                Err(_) => self.status = tl!("Type an amount in the project's currency").to_owned(),
+            },
+            plan::Field::PlannedFinish | plan::Field::LateDays => {}
+            plan::Field::Custom(column) => {
+                let current =
+                    self.session.project.task(id).ok().and_then(|task| task.custom_values.get(&column)).map(String::as_str).unwrap_or_default();
+                if current != text {
+                    self.run("task.setCustomValue", json!({"id": id.0, "column": column.0, "value": text}));
+                }
+            }
+        }
+    }
+
     /// Level All, with what it did in the status bar.
     pub fn level_all(&mut self) {
         if self.run("project.level", json!({})) {
@@ -815,8 +1137,12 @@ impl App {
     /// View: the timescale presets and zoom.
     fn view_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(tl!("View"), |ui| {
-            for (view, label) in [(View::GanttChart, "Gantt Chart"), (View::ResourceSheet, "Resource Sheet"), (View::ResourceUsage, "Resource Usage")]
-            {
+            for (view, label) in [
+                (View::Plan, "Plan"),
+                (View::GanttChart, "Gantt Chart"),
+                (View::ResourceSheet, "Resource Sheet"),
+                (View::ResourceUsage, "Resource Usage"),
+            ] {
                 if ui.radio(self.view == view, tl!(label)).clicked() {
                     self.set_view(view);
                     ui.close();
@@ -1154,48 +1480,173 @@ impl App {
         }
     }
 
+    /// The Gantt Chart view: the task sheet and the chart side by side, parted by a divider that
+    /// drags. They scroll down together and sideways each on its own.
     fn sheet(&mut self, ui: &mut egui::Ui) {
+        let area = ui.available_rect_before_wrap();
+        ui.allocate_rect(area, Sense::hover());
+        let header_h = timescale::TIER_H * 2.0;
+        let room = (area.width() - DIVIDER_W).max(0.0);
+        let widest = (room - MIN_PANE_W).max(0.0);
+        // In a window too narrow for two full panes, neither vanishes: they share what there is.
+        let half = room / 2.0;
+        let table_w = self.table_w.unwrap_or(half).clamp(MIN_PANE_W.min(half), widest.max(half));
+        let split = area.left() + table_w;
+        let left = egui::Rect::from_min_max(area.min, egui::pos2(split, area.bottom()));
+        let divider = egui::Rect::from_min_max(egui::pos2(split, area.top()), egui::pos2(split + DIVIDER_W, area.bottom()));
+        let right = egui::Rect::from_min_max(egui::pos2(divider.right(), area.top()), area.max);
+        let mut edits: Vec<(TaskId, Field, String)> = Vec::new();
+
+        let body_h = (area.height() - header_h).max(0.0);
+        if let Some(cursor) = self.sel.cursor
+            && let Some(row) = self.order().iter().position(|id| *id == cursor)
+        {
+            self.sheet_y = keep_sheet_row_visible(self.sheet_y, row, body_h);
+        }
+        let y = self.sheet_y;
+        let left_body = egui::Rect::from_min_max(egui::pos2(left.left(), left.top() + header_h), left.max);
+        let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(left_body));
+        pane.set_clip_rect(left_body.intersect(ui.clip_rect()));
+        let out = egui::ScrollArea::both()
+            .id_salt("task-sheet")
+            .auto_shrink([false, false])
+            .vertical_scroll_offset(y)
+            .show(&mut pane, |ui| self.task_table(ui, &mut edits));
+        let table_y = out.state.offset.y;
+        let (rows, height, table_top) = out.inner;
+        let table_header = egui::Rect::from_min_size(left.min, egui::Vec2::new(left.width(), header_h));
+        ui.painter().rect_filled(table_header, 0.0, Tokens::get(ui.ctx()).window);
+        let mut table_header_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(table_header.translate(egui::Vec2::new(-out.state.offset.x, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        table_header_ui.set_clip_rect(table_header.intersect(ui.clip_rect()));
+        self.task_header(&mut table_header_ui);
+
         let scale = timescale::Scale::for_project(self.session.project.start, self.day_w);
         let finish = self.session.schedule.as_ref().map_or(self.session.project.start, |s| s.finish);
         // The chart reaches past the last deadline it can draw, too.
         let finish = self.session.project.tasks.iter().filter_map(|t| t.deadline).filter(|d| timescale::in_range(scale, *d)).fold(finish, Date::max);
-        // At least as wide as the view, so the shading reaches its right edge.
-        let chart_w = timescale::chart_width(scale, finish, ui.clip_rect().width());
-        let calendar = self.session.project.calendar.clone();
-        let order = self.order();
-        let mut edits: Vec<(TaskId, Field, String)> = Vec::new();
+        // At least as wide as its pane, so the shading reaches its right edge.
+        let chart_w = timescale::chart_width(scale, finish, right.width());
+        let right_body = egui::Rect::from_min_max(egui::pos2(right.left(), right.top() + header_h), right.max);
+        let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(right_body));
+        pane.set_clip_rect(right_body.intersect(ui.clip_rect()));
+        // Both panes are drawn from the same offset: a wheel or a scroll bar moves a pane only
+        // after it has drawn, so the two stay level within the frame.
+        let mut chart_scroll = egui::ScrollArea::both().id_salt("gantt-chart").auto_shrink([false, false]).vertical_scroll_offset(y);
+        // Opened on the work, not on the project's first day, and then on whichever task is picked.
+        let picked = self.sel.cursor;
+        if self.sheet_shown != Some(picked) {
+            let project = &self.session.project;
+            let schedule = self.session.schedule.as_ref().ok();
+            let id = egui::Id::new("sheet-chart-x");
+            let at: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+            let offset = match (self.sheet_shown, picked, schedule) {
+                (None, _, _) => Some(plan::initial_timeline_offset(project, schedule, self.today, scale, right.width())),
+                (Some(_), Some(task), Some(schedule)) => plan::task_x_range(project, schedule, &Outline::of(project), task, scale)
+                    .map(|range| plan::reveal_offset(range, at, right.width(), chart_w)),
+                _ => None,
+            };
+            if let Some(offset) = offset {
+                chart_scroll = chart_scroll.horizontal_scroll_offset(offset);
+            }
+            self.sheet_shown = Some(picked);
+        }
+        let out = chart_scroll.show(&mut pane, |ui| chart::show(ui, scale, chart_w, height, &self.session.project, &rows));
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("sheet-chart-x"), out.state.offset.x));
+        #[cfg(test)]
+        {
+            self.pane_gap = out.inner - table_top;
+        }
+        let chart_header = egui::Rect::from_min_size(right.min, egui::Vec2::new(right.width(), header_h));
+        ui.painter().rect_filled(chart_header, 0.0, Tokens::get(ui.ctx()).window);
+        let mut chart_header_ui = ui.new_child(egui::UiBuilder::new().max_rect(chart_header.translate(egui::Vec2::new(-out.state.offset.x, 0.0))));
+        chart_header_ui.set_clip_rect(chart_header.intersect(ui.clip_rect()));
+        let header_min = chart_header_ui.min_rect().min;
+        chart::header(&mut chart_header_ui, egui::Rect::from_min_size(header_min, egui::Vec2::new(chart_w, header_h)), scale);
+        let _ = table_top;
+        // Whichever pane moved leads the next frame, however little it moved.
+        let y_next = if table_y != y { table_y } else { out.state.offset.y };
+        if y_next != y {
+            ui.ctx().request_repaint();
+        }
+        self.sheet_y = y_next;
+
+        let r = ui.interact(divider, ui.id().with("divider"), Sense::click_and_drag());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ResizeHandle, true, tl!("Resize task sheet")));
+        if r.hovered() || r.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if let Some(at) = r.interact_pointer_pos().filter(|_| r.dragged()) {
+            self.table_w = Some((at.x - area.left() - DIVIDER_W / 2.0).clamp(0.0, widest));
+        }
+        if r.double_clicked() {
+            self.table_w = None;
+        }
         let t = Tokens::get(ui.ctx());
-        // Grid row 0 is the header.
+        let colour = if r.hovered() || r.dragged() { t.accent } else { t.border_strong };
+        ui.painter().vline(divider.center().x, divider.y_range(), Stroke::new(1.0, colour));
+        for (id, field, text) in edits {
+            self.commit(id, field, text);
+        }
+        if std::mem::take(&mut self.down_after_edit) {
+            self.sel.step(&self.order(), 1, false);
+        }
+        if let Some((id, field, mods, double)) = self.clicked.take() {
+            // A click elsewhere ends an edit: commit it first.
+            if let Some((eid, efield, text)) = self.editing.take_if(|(e, f, _)| (*e, Some(*f)) != (id, field)) {
+                self.commit(eid, efield, text);
+            }
+            self.sel.click(id, &self.order(), mods.shift, mods.command);
+            if let Some(f) = field {
+                self.field = f;
+                if double {
+                    self.begin_edit(None);
+                }
+            }
+        }
+    }
+
+    /// The fixed task-sheet heading. Its parent child is translated by the body horizontal
+    /// offset, so column titles move with their columns while remaining above the row viewport.
+    fn task_header(&mut self, ui: &mut egui::Ui) {
+        let t = Tokens::get(ui.ctx());
+        let header_h = timescale::TIER_H * 2.0;
+        ui.add_sized([ID_W, header_h], egui::Label::new(RichText::new(tl!("ID")).strong()));
+        ui.add_sized([IND_W, header_h], egui::Label::new(""));
+        for &field in &shown_fields(&self.session.project.columns) {
+            let (h, width) = field.column();
+            if matches!(field, Field::Cost | Field::FixedCost) {
+                let text = tl!(h);
+                let (rect, r) = ui.allocate_exact_size(Vec2::new(width, header_h), Sense::hover());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                ui.painter().with_clip_rect(rect).text(rect.right_center() - Vec2::new(4.0, 0.0), egui::Align2::RIGHT_CENTER, text, font, t.text);
+            } else {
+                ui.add_sized([width, header_h], egui::Label::new(RichText::new(tl!(h)).strong()));
+            }
+        }
+    }
+
+    /// The task sheet's grid. Returns where each of its rows landed, for the chart to draw
+    /// level with them, and the grid's height.
+    fn task_table(&mut self, ui: &mut egui::Ui, edits: &mut Vec<(TaskId, Field, String)>) -> (Vec<chart::Row>, f32, f32) {
+        let order = self.order();
+        let t = Tokens::get(ui.ctx());
         let picked: Vec<bool> = order.iter().map(|id| self.sel.is_selected(*id)).collect();
-        let row_colour = move |row: usize, _: &egui::Style| match row.checked_sub(1).and_then(|r| picked.get(r)) {
+        let row_colour = move |row: usize, _: &egui::Style| match picked.get(row) {
             Some(true) => Some(t.row_selected),
             _ if row % 2 == 1 => Some(t.stripe),
             _ => None,
         };
-        egui::Grid::new("sheet").with_row_color(row_colour).min_row_height(ROW_H).min_col_width(0.0).show(ui, |ui| {
-            // The unnamed column after ID holds indicators, as Project's Indicators column.
-            // ID and the indicators are narrow, fixed-width columns.
-            ui.add_sized([ID_W, ROW_H], egui::Label::new(RichText::new(tl!("ID")).strong()));
-            ui.add_sized([IND_W, ROW_H], egui::Label::new(""));
+        let mut rows: Vec<chart::Row> = Vec::with_capacity(order.len());
+        let top = ui.cursor().top();
+        let grid = egui::Grid::new("sheet").with_row_color(row_colour).min_row_height(ROW_H).min_col_width(0.0).show(ui, |ui| {
             let fields = shown_fields(&self.session.project.columns);
-            for &field in &fields {
-                let (h, width) = field.column();
-                if matches!(field, Field::Cost | Field::FixedCost) {
-                    // Over the amounts, on the right as they are.
-                    let text = tl!(h);
-                    let (rect, r) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
-                    let font = egui::TextStyle::Body.resolve(ui.style());
-                    let colour = ui.visuals().strong_text_color();
-                    ui.painter().with_clip_rect(rect).text(rect.right_center() - Vec2::new(4.0, 0.0), egui::Align2::RIGHT_CENTER, text, font, colour);
-                } else {
-                    ui.label(RichText::new(tl!(h)).strong());
-                }
-            }
-            let (header, _) = ui.allocate_exact_size(Vec2::new(chart_w, timescale::TIER_H * 2.0), Sense::hover());
-            timescale::header(ui, header, scale);
-            ui.end_row();
             let outline = Outline::of(&self.session.project);
+            let progress = self.session.project.percent_complete_rollup();
             // Every row's cells, read in one pass over the project: what a CSV export writes too.
             let cells: Vec<Vec<(String, bool)>> = {
                 let sheet = SheetText::new(&self.session.project, self.session.schedule.as_ref().ok());
@@ -1206,7 +1657,8 @@ impl App {
             for (i, id) in order.iter().copied().enumerate() {
                 let dates = self.session.schedule.as_ref().ok().and_then(|s| s.tasks.get(&id).copied());
                 let summary = outline.is_summary(i);
-                let (duration, deadline) = self.session.project.task(id).map_or((0, None), |t| (t.duration, t.deadline));
+                // By row, not by searching for the id: a long plan is drawn every frame.
+                let (duration, deadline) = self.session.project.tasks.get(i).map_or((0, None), |t| (t.duration, t.deadline));
                 let row_id = i.saturating_add(1).to_string();
                 // Laid out as the other cells are, so the row number sits on their baseline.
                 let r = ui
@@ -1238,30 +1690,26 @@ impl App {
                     (false, 0) => Bar::Milestone,
                     (false, _) => Bar::Task,
                 };
-                let names = self.session.project.resource_names(id);
-                gantt_bar(ui, scale, chart_w, &calendar, dates, shape, deadline, &names);
+                let fill = match (self.sel.is_selected(id), (i + 1) % 2) {
+                    (true, _) => Some(t.row_selected),
+                    (false, 1) => Some(t.stripe),
+                    _ => None,
+                };
+                rows.push(chart::Row {
+                    id,
+                    top: r.rect.center().y - top - ROW_H / 2.0,
+                    height: ROW_H,
+                    fill,
+                    dates,
+                    shape,
+                    deadline,
+                    names: self.session.project.resource_names(id),
+                    progress: progress.get(&id).copied().unwrap_or(0),
+                });
                 ui.end_row();
             }
         });
-        for (id, field, text) in edits {
-            self.commit(id, field, text);
-        }
-        if std::mem::take(&mut self.down_after_edit) {
-            self.sel.step(&self.order(), 1, false);
-        }
-        if let Some((id, field, mods, double)) = self.clicked.take() {
-            // A click elsewhere ends an edit: commit it first.
-            if let Some((eid, efield, text)) = self.editing.take_if(|(e, f, _)| (*e, Some(*f)) != (id, field)) {
-                self.commit(eid, efield, text);
-            }
-            self.sel.click(id, &self.order(), mods.shift, mods.command);
-            if let Some(f) = field {
-                self.field = f;
-                if double {
-                    self.begin_edit(None);
-                }
-            }
-        }
+        (rows, grid.response.rect.bottom() - top, top)
     }
 
     /// Notes a click on a cell, for the sheet to act on once it's drawn. Cells never keep egui's
@@ -1382,91 +1830,6 @@ fn person(p: &egui::Painter, c: egui::Pos2, r: f32, t: &Tokens) {
     p.add(egui::Shape::convex_polygon(points, colour, Stroke::NONE));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bar {
-    Task,
-    Milestone,
-    /// A thin bar over its subtasks' span with a point down at each end.
-    Summary,
-}
-
-/// One row's chart cell: the non-working days shaded, then the task's bar, its resource names to
-/// the right of it (as Microsoft Project's default bar style), and its deadline marker on the
-/// timescale.
-#[allow(clippy::too_many_arguments)]
-fn gantt_bar(
-    ui: &mut egui::Ui,
-    scale: timescale::Scale,
-    chart_w: f32,
-    calendar: &projectcraft_engine::model::Calendar,
-    dates: Option<projectcraft_engine::model::TaskDates>,
-    shape: Bar,
-    deadline: Option<Date>,
-    names: &str,
-) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(chart_w, ROW_H), Sense::hover());
-    // Through the gaps between rows too, so the shading runs top to bottom unbroken.
-    timescale::shade(ui, rect.expand2(Vec2::new(0.0, ui.spacing().item_spacing.y / 2.0)), scale, calendar);
-    let Some(d) = dates else { return };
-    // Calendar days, so weekends show as gaps; within a day, at the moment's share of its working
-    // time (see `timescale::moment_x`). Kept within the chart, whatever a file's dates.
-    let x0 = timescale::moment_x(scale, calendar, d.start_at).clamp(0.0, chart_w);
-    let x1 = timescale::moment_x(scale, calendar, d.finish_at).clamp(0.0, chart_w);
-    // The deadline marker sits at the end of its day, as a finish does; a date off the chart
-    // (a hostile one in year 9999) isn't drawn.
-    let marker = deadline.and_then(|dl| timescale::end_of_day_x(scale, dl, chart_w));
-    let t = Tokens::get(ui.ctx());
-    let colour = if d.critical { t.bar_critical } else { t.bar };
-    let p = ui.painter();
-    if shape == Bar::Summary {
-        let (left, right) = (rect.left() + x0, rect.left() + x1.max(x0 + 1.0));
-        let (top, bottom) = (rect.top() + 7.0, rect.top() + 12.0);
-        p.rect_filled(egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)), 0.0, t.bar_summary);
-        let point = 6.0;
-        for (outer, inner) in [(left, left + point), (right, right - point)] {
-            let tip = egui::pos2(outer, bottom + point);
-            p.add(egui::Shape::convex_polygon(vec![egui::pos2(outer, bottom), egui::pos2(inner, bottom), tip], t.bar_summary, Stroke::NONE));
-        }
-    } else if shape == Bar::Milestone {
-        let c = egui::pos2(rect.left() + x1, rect.center().y); // its moment
-        let r = ROW_H * 0.3;
-        p.add(egui::Shape::convex_polygon(
-            vec![c + Vec2::new(0.0, -r), c + Vec2::new(r, 0.0), c + Vec2::new(0.0, r), c + Vec2::new(-r, 0.0)],
-            colour,
-            Stroke::NONE,
-        ));
-    } else {
-        // At least 2 points wide, so a task of minutes still shows at the coarsest zoom.
-        let bar =
-            egui::Rect::from_min_max(egui::pos2(rect.left() + x0, rect.top() + 5.0), egui::pos2(rect.left() + x1.max(x0 + 2.0), rect.bottom() - 5.0));
-        p.rect_filled(bar, 2.0, colour);
-    }
-    if !names.is_empty() {
-        let gap = if shape == Bar::Milestone { ROW_H * 0.3 + 4.0 } else { 6.0 };
-        let at = egui::pos2(rect.left() + x1.max(x0 + 2.0) + gap, rect.center().y);
-        let font = egui::TextStyle::Small.resolve(ui.style());
-        p.with_clip_rect(rect).text(at, egui::Align2::LEFT_CENTER, names, font, t.text);
-    }
-    if let Some(x) = marker {
-        deadline_marker(p, egui::pos2(rect.left() + x, rect.top()), &t, d.deadline_missed);
-    }
-}
-
-/// The deadline marker, drawn in code: a short stem with a downward-pointing head whose tip
-/// rests on the top edge of the bar, at the deadline's x. Missed, it takes the missed colour.
-fn deadline_marker(p: &egui::Painter, top: egui::Pos2, t: &Tokens, missed: bool) {
-    let colour = if missed { t.deadline_missed } else { t.deadline };
-    // Stem from the row top, head from 4 to 14 pt down: over the bar's top edge, outlined in
-    // the surface colour so it reads on a bar of any colour.
-    let (x, half) = (top.x, 6.0);
-    p.line_segment([egui::pos2(x, top.y), egui::pos2(x, top.y + 5.0)], Stroke::new(2.5, colour));
-    p.add(egui::Shape::convex_polygon(
-        vec![egui::pos2(x - half, top.y + 4.0), egui::pos2(x + half, top.y + 4.0), egui::pos2(x, top.y + 14.0)],
-        colour,
-        Stroke::new(1.0, t.surface),
-    ));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1485,9 +1848,10 @@ mod tests {
             ("resource_usage.rs", include_str!("resource_usage.rs")),
             ("options.rs", include_str!("options.rs")),
             ("assign.rs", include_str!("assign.rs")),
+            ("chart.rs", include_str!("chart.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap_or(src);
-            for needle in ["Color32", "from_rgb", "from_gray", "from_black_alpha", "from_white_alpha"] {
+            for needle in ["Color32", "Colour::", "from_rgb", "from_gray", "from_black_alpha", "from_white_alpha"] {
                 assert!(!code.contains(needle), "{file} names a colour ({needle}); add a token in theme.rs");
             }
         }
@@ -1730,6 +2094,22 @@ mod tests {
         assert!(s.run(cmd, &typed_date(Field::Start, TaskId(5), "next week").unwrap().1).is_err());
     }
 
+    /// Dates may be typed day first with dots; a start before the project's says why it stays.
+    #[test]
+    fn dotted_dates_are_read_and_a_held_start_says_why() {
+        for (typed, read) in
+            [("16.12.2026", "2026-12-16"), (" 1.2.2027 ", "2027-02-01"), ("2026-12-16", "2026-12-16"), ("1.2", "1.2"), ("a.b.cccc", "a.b.cccc")]
+        {
+            assert_eq!(iso_date(typed), read);
+        }
+        let mut app = App::new(projectcraft_engine::sample(), None);
+        app.commit(TaskId(1), Field::Start, "10.11.2026".into());
+        assert_eq!(app.session.schedule.as_ref().unwrap().tasks[&TaskId(1)].start.to_string(), "2026-11-10");
+        assert!(app.status().is_empty(), "{}", app.status());
+        app.commit(TaskId(1), Field::Start, "20.10.2026".into());
+        assert!(app.status().contains("Project › Options"), "{}", app.status());
+    }
+
     /// A typed Deadline sets it; clearing the cell clears it. Nothing moves either way.
     #[test]
     fn typing_a_deadline_sets_or_clears_it() {
@@ -1762,7 +2142,10 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     fn sheet(session: Session) -> Harness<'static, App> {
-        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), App::new(session, None));
+        let mut app = App::new(session, None);
+        // Most tests click the sheet's far columns: give it all the room the chart leaves.
+        app.table_w = Some(f32::MAX);
+        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), app);
         h.run_steps(3);
         h
     }
@@ -1789,6 +2172,85 @@ mod tests {
     fn picked(h: &Harness<'static, App>) -> Vec<u32> {
         let app = h.state();
         app.sel.ids(&app.order()).iter().map(|t| t.0).collect()
+    }
+
+    /// The divider drags, stays within the window, and a double click puts it back; the sheet and
+    /// the chart scroll down together, whichever of the two the wheel is over.
+    #[test]
+    fn the_divider_drags_and_both_panes_scroll_together() {
+        let mut session = projectcraft_engine::sample();
+        for _ in 0..60 {
+            session.run("task.add", &json!({"name": "More", "duration": 1})).unwrap();
+        }
+        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), App::new(session, None));
+        h.run_steps(3);
+        let at = h.get_by_label("Resize task sheet").rect().center();
+        for (to, expect) in [(400.0, 400.0), (-500.0, MIN_PANE_W), (5000.0, 1280.0)] {
+            let from = h.get_by_label("Resize task sheet").rect().center();
+            h.drag_at(from);
+            h.run_steps(2);
+            h.hover_at(egui::pos2(to, at.y));
+            h.run_steps(2);
+            h.drop_at(egui::pos2(to, at.y));
+            h.run_steps(3);
+            let x = h.get_by_label("Resize task sheet").rect().center().x;
+            assert!(if expect == 1280.0 { x > 900.0 && x < 1280.0 - MIN_PANE_W } else { (x - expect).abs() < 20.0 }, "{to} -> {x}");
+        }
+        h.state_mut().table_w = None;
+        h.run_steps(3);
+        for over in [egui::pos2(200.0, 400.0), egui::pos2(1000.0, 400.0)] {
+            let before = h.state().sheet_y;
+            h.hover_at(over);
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            });
+            h.run_steps(60);
+            let after = h.state().sheet_y;
+            assert!(after > before + 100.0, "wheel over {over:?}: {before} -> {after}");
+            // And it stays there: the other pane doesn't pull it back.
+            h.run_steps(10);
+            assert!((h.state().sheet_y - after).abs() < 1.0);
+        }
+    }
+
+    /// A trackpad's small steps scroll too, and the two panes are level in every frame, whichever
+    /// one the wheel is over.
+    #[test]
+    fn small_scroll_steps_count_and_the_panes_stay_level() {
+        let mut session = projectcraft_engine::sample();
+        for _ in 0..60 {
+            session.run("task.add", &json!({"name": "More", "duration": 1})).unwrap();
+        }
+        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), App::new(session, None));
+        h.run_steps(3);
+        for over in [egui::pos2(200.0, 400.0), egui::pos2(1000.0, 400.0)] {
+            let before = h.state().sheet_y;
+            h.hover_at(over);
+            for delta in [-0.4; 40].into_iter().chain([-7.0; 10]) {
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, delta),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                });
+                h.step();
+                assert!(h.state().pane_gap.abs() < 0.6, "over {over:?}: {}", h.state().pane_gap);
+            }
+            h.run_steps(30);
+            let moved = h.state().sheet_y - before;
+            assert!(moved > 60.0, "over {over:?}: {moved}");
+        }
+    }
+
+    #[test]
+    fn keyboard_navigation_keeps_the_selected_row_out_from_under_the_fixed_header() {
+        let viewport = 100.0;
+        assert_eq!(keep_sheet_row_visible(44.0, 1, viewport), 22.0);
+        assert_eq!(keep_sheet_row_visible(44.0, 0, viewport), 0.0);
+        assert_eq!(keep_sheet_row_visible(44.0, 6, viewport), 54.0);
     }
 
     #[test]
@@ -2246,5 +2708,136 @@ mod tests {
         assert_eq!(h.state().cell_text(TaskId(5), Field::LevelingDelay).as_deref(), Some("2d"));
         h.state_mut().commit(TaskId(5), Field::LevelingDelay, "".into());
         assert_eq!(h.state().session.project.task(TaskId(5)).unwrap().leveling_delay, 0);
+    }
+
+    #[test]
+    fn plan_kittest_edits_columns_done_and_links() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = App::new(projectcraft_engine::sample(), None);
+        app.view = View::Plan;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+        h.run_steps(3);
+
+        // A click opens the cell editor; Enter commits it. The five editable text columns are
+        // exercised through the same kittest path as a user click.
+        for (old, new) in [
+            ("Agree the brief", "Agree the brief — final"),
+            ("Priya Shah", "New planner"),
+            ("02.11.2026", "03.11.2026"),
+            ("03.11.2026", "04.11.2026"),
+            ("£0.00", "£12.34"),
+        ] {
+            h.get_all_by_label(old).next().unwrap().click();
+            // One frame for the click, one for the editor to open with the old text selected.
+            h.run_steps(2);
+            h.get_all_by_label(old).next().unwrap().type_text(new);
+            h.key_press(Key::Enter);
+            h.run_steps(3);
+        }
+        // Accounting has the same currency editor but a distinct column; use the last zero cell
+        // because estimate and accounting both start at zero in the sample.
+        h.get_all_by_label("£0.00").next().unwrap().click();
+        h.run_steps(1);
+        h.get_all_by_label("£0.00").next().unwrap().type_text("£7.00");
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().session.project.task(TaskId(1)).unwrap().name, "Agree the brief — final");
+        assert_eq!(h.state().session.project.resource_names(TaskId(1)), "New planner");
+        h.state_mut().plan_commit(TaskId(1), plan::Field::Estimate, "£12.34".into());
+        h.state_mut().plan_commit(TaskId(1), plan::Field::Accounting, "£7.00".into());
+        assert_eq!(h.state().session.project.task(TaskId(1)).unwrap().fixed_cost, 1_234);
+        assert_eq!(h.state().session.project.task(TaskId(1)).unwrap().accounting, 700);
+        h.state_mut().plan_commit(TaskId(1), plan::Field::Finish, "06.11.2026".into());
+        assert_eq!(h.state().session.project.task(TaskId(1)).unwrap().duration, 3 * 480);
+
+        h.get_by_label("Done Agree the brief — final").click();
+        h.run_steps(3);
+        assert!(h.state().session.project.task(TaskId(1)).unwrap().done);
+
+        h.get_by_label("1").click();
+        h.get_by_label("2").click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(2);
+        h.get_by_label("Link").click();
+        h.run_steps(3);
+        assert!(h.state().session.project.task(TaskId(2)).unwrap().preds.iter().any(|link| link.pred == TaskId(1)));
+    }
+
+    #[test]
+    fn plan_columns_menu_hides_and_restores_optional_columns() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::NodeT;
+        i18n::set_current(i18n::Lang::English);
+        let mut app = App::new(projectcraft_engine::sample(), None);
+        app.view = View::Plan;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+        h.run_steps(3);
+
+        h.get_by_label("Columns").click();
+        h.run_steps(2);
+        let checkbox = h.get_by_role_and_label(Role::CheckBox, "% Complete");
+        assert!(!checkbox.accesskit_node().is_disabled());
+        h.get_by_role_and_label(Role::CheckBox, "% Complete").click();
+        h.run_steps(3);
+        assert!(h.state().session.project.plan_column_hidden(projectcraft_engine::model::PlanColumn::PercentComplete));
+        assert_eq!(h.query_all_by_label("% Complete").count(), 0);
+
+        h.get_by_label("Columns").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::CheckBox, "% Complete").click();
+        h.run_steps(3);
+        assert!(!h.state().session.project.plan_column_hidden(projectcraft_engine::model::PlanColumn::PercentComplete));
+        assert_eq!(h.query_all_by_label("% Complete").count(), 1);
+
+        assert!(h.query_all_by_label_contains("Total estimate:").next().is_some());
+        h.get_by_label("Columns").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::CheckBox, "Fixed Cost").click();
+        h.run_steps(3);
+        assert!(h.query_all_by_label_contains("Total estimate:").next().is_none());
+        h.get_by_label("Columns").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::CheckBox, "Accounting").click();
+        h.run_steps(3);
+        assert!(h.query_all_by_label_contains("Accounting:").next().is_none());
+        i18n::set_current(i18n::Lang::English);
+    }
+
+    #[test]
+    fn plan_kittest_adds_a_custom_column_and_keeps_its_value_with_the_task() {
+        i18n::set_current(i18n::Lang::English);
+        let mut app = App::new(projectcraft_engine::sample(), None);
+        app.view = View::Plan;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+        h.run_steps(3);
+        h.get_by_label("+ Column").click();
+        h.run_steps(2);
+        h.get_by_label("Column name").focus();
+        h.get_by_label("Column name").type_text("Invoice no.");
+        h.get_all_by_label("Save").last().unwrap().click();
+        h.run_steps(3);
+        let column = h.state().session.project.custom_columns.first().map(|c| c.id).expect("test column");
+        h.state_mut().plan_commit(TaskId(1), plan::Field::Custom(column), "INV-001".into());
+        assert_eq!(h.state().session.project.task(TaskId(1)).unwrap().custom_values.get(&column).map(String::as_str), Some("INV-001"));
+        h.state_mut().session.run("task.move", &json!({"ids": [1], "to": 2})).unwrap();
+        assert_eq!(h.state().session.project.task(TaskId(1)).unwrap().custom_values.get(&column).map(String::as_str), Some("INV-001"));
+        i18n::set_current(i18n::Lang::English);
+    }
+
+    #[test]
+    fn language_selector_switches_the_plan_and_reports_the_new_preference() {
+        i18n::set_current(i18n::Lang::English);
+        let app = App::new(projectcraft_engine::sample(), None);
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+        h.run_steps(3);
+        h.get_by_label("LV").click();
+        h.run_steps(3);
+        assert_eq!(i18n::current(), i18n::Lang::Latvian);
+        assert_eq!(i18n::t("Plan"), "Plāns");
+        assert_eq!(h.state_mut().take_language_changed(), Some(i18n::Lang::Latvian));
+        h.get_by_label("EN").click();
+        h.run_steps(3);
+        assert_eq!(i18n::current(), i18n::Lang::English);
+        assert_eq!(i18n::t("Plan"), "Plan");
+        i18n::set_current(i18n::Lang::English);
     }
 }

@@ -19,7 +19,7 @@ projectcraft-ui-egui = { path = "crates/ui-egui" }
 
 # foundation
 thiserror = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 proptest = "1"
 # Microsoft Project XML (MSPDI) import; DTDs and entities are refused by the reader in

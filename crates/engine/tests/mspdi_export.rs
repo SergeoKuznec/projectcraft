@@ -6,13 +6,22 @@ mod common;
 
 use common::generated;
 use projectcraft_engine::Session;
-use projectcraft_engine::interchange::Format;
+use projectcraft_engine::interchange::{Format, Outcome};
 use projectcraft_engine::model::{Date, DurationUnit, Link, LinkKind, Project, ResourceType};
 use proptest::prelude::*;
 
 /// What an export → import keeps of `like`: everything but the counters and views the file has
 /// no place for, with names trimmed of spaces at their ends, as the importer reads every name.
 fn comparable(mut p: Project, like: &Project) -> Project {
+    let progress = like.percent_complete_rollup();
+    let outline = projectcraft_engine::model::Outline::of(like);
+    // XML writes effective summary progress; its stored input is ignored by the rollup.
+    for (row, (t, l)) in p.tasks.iter_mut().zip(&like.tasks).enumerate() {
+        if outline.is_summary(row) && progress.get(&l.id).copied() == Some(t.percent_complete) {
+            t.percent_complete = l.percent_complete;
+            t.done = l.done;
+        }
+    }
     for (t, l) in p.tasks.iter_mut().zip(&like.tasks) {
         if t.name == l.name.trim() {
             t.name = l.name.clone();
@@ -138,8 +147,13 @@ fn the_import_fixtures_round_trip() {
         let s1 = Session::import_file(&path, None).unwrap();
         let x1 = s1.export(Format::Mspdi).unwrap();
         let s2 = Session::import(Format::Mspdi, x1.as_bytes()).unwrap();
-        assert_eq!(s2.project, s1.project, "{}: import → export → import", path.display());
-        assert!(s2.import_report().unwrap().lines.is_empty(), "{}: {}", path.display(), s2.import_report().unwrap().text());
+        assert_eq!(comparable(s2.project.clone(), &s1.project), s1.project, "{}: import → export → import", path.display());
+        assert!(
+            s2.import_report().unwrap().lines.iter().all(|line| line.outcome == Outcome::KeptForExport),
+            "{}: {}",
+            path.display(),
+            s2.import_report().unwrap().text()
+        );
         assert_eq!(s2.export(Format::Mspdi).unwrap(), x1, "{}: export → import → export", path.display());
     }
     assert!(seen >= 5, "the fixtures, and the parity fixtures, were found");

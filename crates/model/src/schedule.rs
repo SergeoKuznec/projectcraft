@@ -1065,6 +1065,83 @@ fn off_calendar(p: &Project, r: ResourceId) -> ModelError {
     ModelError::Invalid(format!("{name}'s calendar has no working time left for its work (no working days, or past year 9999)"))
 }
 
+/// The first or last working day reached by rolling a non-working file date on the project
+/// calendar.  Imported dates are only reported when the scheduler landed on exactly this day;
+/// links, resources and other scheduling inputs therefore remain the source of every other date.
+fn rolled_working_day(calendar: &crate::Calendar, date: Date, forward: bool) -> Option<Date> {
+    let step = if forward { 1 } else { -1 };
+    let mut day = date;
+    for _ in 0..=crate::MAX_DAYS {
+        if !calendar.times_on(day).is_empty() {
+            return Some(day);
+        }
+        day = day.add_days(step)?;
+    }
+    None
+}
+
+/// Applies the imported file's non-working endpoints to the values presented to callers.  This
+/// is deliberately after all scheduling passes: the project calendar, early/late offsets,
+/// successors, slack and resource walks above never see an imported date as working time.
+fn report_imported_dates(p: &Project, tree: &Tree, schedule: &mut Schedule) {
+    let computed: Vec<Option<(Moment, Moment)>> =
+        p.tasks.iter().map(|task| schedule.tasks.get(&task.id).map(|d| (d.start_at, d.finish_at))).collect();
+    let mut reported: Vec<(Option<(Date, u16)>, Option<(Date, u16)>)> = vec![(None, None); p.tasks.len()];
+    for (row, task) in p.tasks.iter().enumerate() {
+        let Some(pin) = p.mspdi.schedule_pins.get(&task.id) else { continue };
+        let Some(dates) = schedule.tasks.get(&task.id) else { continue };
+        let start = pin.pin_start.then_some(pin.start).flatten().filter(|date| p.calendar.times_on(*date).is_empty()).and_then(|date| {
+            rolled_working_day(&p.calendar, date, true).filter(|rolled| *rolled == dates.start).map(|_| (date, dates.start_at.minute))
+        });
+        let finish = pin.pin_finish.then_some(pin.finish).flatten().filter(|date| p.calendar.times_on(*date).is_empty()).and_then(|date| {
+            let rolled_forward = rolled_working_day(&p.calendar, date, true);
+            let rolled_backward = rolled_working_day(&p.calendar, date, false);
+            (rolled_forward == Some(dates.finish) || rolled_backward == Some(dates.finish)).then_some((date, dates.finish_at.minute))
+        });
+        if let Some(slot) = reported.get_mut(row) {
+            *slot = (start, finish);
+        }
+    }
+
+    for (row, task) in p.tasks.iter().enumerate() {
+        let Some((start, finish)) = reported.get(row).copied() else { continue };
+        let Some(dates) = schedule.tasks.get_mut(&task.id) else { continue };
+        if let Some((date, minute)) = start {
+            dates.start = date;
+            dates.start_at = Moment { date, minute };
+        }
+        if let Some((date, minute)) = finish {
+            dates.finish = date;
+            dates.finish_at = Moment { date, minute };
+        }
+    }
+    // A summary spans its subtasks, so it follows the dates they report: a stage closed by a
+    // milestone on a Saturday ends on that Saturday. Bottom up, so nested summaries carry it on.
+    for (row, task) in p.tasks.iter().enumerate().rev() {
+        let Some(kids) = tree.summary(row) else { continue };
+        let at = |moment: Moment| (moment.date, moment.minute);
+        let was = |kid: &usize| computed.get(*kid).copied().flatten();
+        let now = |kid: &usize| p.tasks.get(*kid).and_then(|t| schedule.tasks.get(&t.id)).map(|d| (d.start_at, d.finish_at));
+        if kids.iter().all(|kid| was(kid) == now(kid)) {
+            continue;
+        }
+        let was_start = kids.iter().filter_map(was).map(|d| d.0).min_by_key(|m| at(*m)).map(at);
+        let was_finish = kids.iter().filter_map(was).map(|d| d.1).max_by_key(|m| at(*m)).map(at);
+        let start = kids.iter().filter_map(now).map(|d| d.0).min_by_key(|m| at(*m));
+        let finish = kids.iter().filter_map(now).map(|d| d.1).max_by_key(|m| at(*m));
+        let Some(dates) = schedule.tasks.get_mut(&task.id) else { continue };
+        // Only a span that came from the subtasks: a summary with dates of its own keeps them.
+        if let Some(start) = start.filter(|_| was_start.is_some_and(|w| w.0 == dates.start_at.date)) {
+            dates.start = start.date;
+            dates.start_at = start;
+        }
+        if let Some(finish) = finish.filter(|_| was_finish.is_some_and(|w| w.0 == dates.finish_at.date)) {
+            dates.finish = finish.date;
+            dates.finish_at = finish;
+        }
+    }
+}
+
 pub fn schedule(p: &Project) -> Result<Schedule, ModelError> {
     let tree = Tree::of(p);
     let order = order_with(p, &tree)?;
@@ -1208,7 +1285,9 @@ pub fn schedule(p: &Project) -> Result<Schedule, ModelError> {
             p.tasks.get(i).map(|t| (t.id, if lags.project.is_some() { on_project(f, false) - on_project(s, true) } else { d(i) }))
         })
         .collect();
-    Ok(Schedule { tasks, finish: finish_all, rolled_up, assignments })
+    let mut schedule = Schedule { tasks, finish: finish_all, rolled_up, assignments };
+    report_imported_dates(p, &tree, &mut schedule);
+    Ok(schedule)
 }
 
 /// The late dates from one backward pass, by row (summaries rolled up), and each row's duration

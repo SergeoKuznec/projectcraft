@@ -10,14 +10,14 @@
 //! lag (`50%`, of the predecessor's duration) becomes that share of the predecessor's duration.
 //! Each is a report line. A percent lag's `LinkLag` holds tenths of a percent (`500` is 50%).
 //!
-//! The file's Start and Finish of each task are never used for scheduling: once the project is
-//! built it is scheduled, and each task whose dates differ from the file's is a report line.
+//! Manual leaf dates are converted to a start constraint and working duration. Auto tasks keep
+//! their scheduling fields; each whose computed dates differ from the file's is a report line.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::links::Refused;
-use crate::model::{self, Date, DurationUnit, Link, LinkKind, MAX_MINUTES, Options, Outline, Project};
-use crate::mspdi::{line, plural, rows_named};
+use crate::model::{self, Calendar, Constraint, Date, DurationUnit, Link, LinkKind, MAX_DAYS, MAX_MINUTES, Options, Outline, Project, TaskId};
+use crate::mspdi::{clock, line, plural, rows_named};
 use crate::{Outcome, ReportLine};
 
 /// Links read from one file; more are only counted.
@@ -42,11 +42,352 @@ pub(crate) struct FileLink {
 pub(crate) struct FileRow {
     /// The task's Unique ID in the file.
     pub(crate) uid: Option<i64>,
+    pub(crate) manual: bool,
+    pub(crate) milestone: bool,
+    /// A task calendar of its own; such a calendar is not imported and can explain a date gap.
+    pub(crate) calendar: Option<i64>,
+    /// The file expressed the duration as elapsed time; that difference is already reported.
+    pub(crate) elapsed: bool,
+    /// The file's time-of-day constraint was reduced to a date; that difference is already reported.
+    pub(crate) constraint_time: bool,
+    /// The task duration before assignments can repair it from explicit Work.
+    pub(crate) duration: i64,
+    /// The file's Start and Finish times, when its date-time values include readable times.
+    pub(crate) start_time: Option<u16>,
+    pub(crate) finish_time: Option<u16>,
+    /// The file date is scheduling input for this task until the user edits it.
+    pub(crate) pin_start: bool,
+    pub(crate) pin_finish: bool,
     links: Vec<FileLink>,
     /// The link being read.
     link: Option<FileLink>,
     start: Option<Date>,
     finish: Option<Date>,
+}
+
+/// Keeps a later file Start on an otherwise unlinked, automatically scheduled leaf. This is the
+/// one case where a file date is scheduling information rather than merely a date to compare: a
+/// successor must see the imported task as its predecessor at that later date.
+pub(crate) fn pin_unlinked_starts(p: &mut Project, rows: &mut [FileRow]) -> Vec<ReportLine> {
+    let outline = Outline::of(p);
+    let mut parent = vec![None; p.tasks.len()];
+    let mut open = Vec::new();
+    for (row, level) in outline.levels.iter().copied().enumerate() {
+        while open.last().is_some_and(|&s| outline.level(s) >= level) {
+            open.pop();
+        }
+        if let Some(&summary) = open.last()
+            && let Some(slot) = parent.get_mut(row)
+        {
+            *slot = Some(summary);
+        }
+        open.push(row);
+    }
+    let schedule = match model::schedule(p) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let calendar = p.calendar.clone();
+    let mut changed = Vec::new();
+    for (row, file) in rows.iter_mut().enumerate() {
+        let Some(start) = file.start.filter(|d| d.days_since(p.start) >= 0 && d.days_since(p.start) <= MAX_DAYS) else { continue };
+        let Some(task) = p.tasks.get(row) else { continue };
+        if file.manual
+            || outline.is_summary(row)
+            || !task.preds.is_empty()
+            || task.constraint != Constraint::Asap
+            || !summary_chain_is_unlinked(&parent, p, row)
+            || schedule.tasks.get(&task.id).is_none_or(|dates| dates.start >= start)
+        {
+            continue;
+        }
+        if let Some(task) = p.tasks.get_mut(row) {
+            task.constraint = Constraint::StartNoEarlierThan(start);
+            file.pin_start = true;
+            file.pin_finish = file.finish.is_some();
+            if task.duration > 0
+                && let Some(finish) = file.finish.filter(|finish| *finish >= start)
+            {
+                let span = calendar.minutes_between(start, finish).saturating_add(calendar.minutes_on(finish)).clamp(0, MAX_MINUTES);
+                if span > 0 {
+                    task.duration = span;
+                }
+            }
+            changed.push(row);
+        }
+    }
+    if changed.is_empty() {
+        Vec::new()
+    } else {
+        vec![line(
+            Outcome::Converted,
+            "Constraint",
+            &rows_named(&p.tasks, &changed),
+            "a later Start in the file is kept as Start No Earlier Than for a leaf with no predecessors; successors follow it",
+        )]
+    }
+}
+
+fn summary_chain_is_unlinked(parent: &[Option<usize>], p: &Project, row: usize) -> bool {
+    let mut current = parent.get(row).copied().flatten();
+    let mut steps = 0usize;
+    while let Some(summary) = current {
+        if !p.tasks.get(summary).is_none_or(|task| task.preds.is_empty()) {
+            return false;
+        }
+        current = parent.get(summary).copied().flatten();
+        steps = steps.saturating_add(1);
+        if steps > p.tasks.len() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extends auto-scheduled leaf tasks whose file span is longer than their stated duration. This
+/// is the useful part of a split or contoured task when the file has no timephased data: the model
+/// cannot show the gaps, but it can keep the file's finish and let successors follow it.
+///
+/// Tasks are considered in dependency order and rescheduled after each accepted change. A task
+/// with its own calendar is left alone because the calendar, rather than an interruption, can
+/// explain its dates. Assignment values are not touched, so real resources' work and cost stay as
+/// imported; an assignment which was only a file placeholder is already absent from the model.
+pub(crate) fn interrupted_finishes(p: &mut Project, rows: &mut [FileRow]) -> Vec<ReportLine> {
+    let order = dependency_order(p);
+    let mut schedule = match model::schedule(p) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let outline = Outline::of(p);
+    let calendar = p.calendar.clone();
+    let mut changed = Vec::new();
+    for row in order {
+        let Some(file) = rows.get(row) else { continue };
+        if file.manual
+            || file.milestone
+            || file.calendar.is_some()
+            || file.elapsed
+            || file.constraint_time
+            || outline.is_summary(row)
+            || file.duration <= 0
+        {
+            continue;
+        }
+        let Some(task) = p.tasks.get(row) else { continue };
+        if !matches!(
+            task.constraint,
+            Constraint::Asap | Constraint::StartNoEarlierThan(_) | Constraint::StartNoLaterThan(_) | Constraint::MustStartOn(_)
+        ) {
+            continue;
+        }
+        let task_id = task.id;
+        let has_other_resource_calendar = p
+            .assignments
+            .iter()
+            .filter(|a| a.task == task_id)
+            .any(|a| p.resource_calendar(a.resource).map_or(true, |calendar| calendar != p.calendar));
+        if has_other_resource_calendar {
+            continue;
+        }
+        let (Some(start), Some(finish)) = (file.start, file.finish) else { continue };
+        let Some(ours) = p.tasks.get(row).and_then(|task| schedule.tasks.get(&task.id)) else { continue };
+        if start != ours.start || finish <= ours.finish || finish < start {
+            continue;
+        }
+        let span = calendar.minutes_between(start, finish).saturating_add(calendar.minutes_on(finish)).clamp(0, MAX_MINUTES);
+        if span <= file.duration || span <= 0 {
+            continue;
+        }
+        let Some(task) = p.tasks.get_mut(row) else { continue };
+        let old = task.duration;
+        if old >= span {
+            continue;
+        }
+        task.duration = span;
+        if let Some(file) = rows.get_mut(row) {
+            file.pin_finish = true;
+        }
+        match model::schedule(p) {
+            Ok(next) => {
+                schedule = next;
+                changed.push(row);
+            }
+            Err(_) => {
+                if let Some(task) = p.tasks.get_mut(row) {
+                    task.duration = old;
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        Vec::new()
+    } else {
+        vec![line(
+            Outcome::Converted,
+            "Interrupted tasks",
+            &rows_named(&p.tasks, &changed),
+            "the file's finish is kept by extending the task; the interruption itself is not shown",
+        )]
+    }
+}
+
+/// A stable topological order of the explicit predecessor links. The importer already removes
+/// link cycles, but falling back to row order keeps this helper bounded and harmless for damaged
+/// input if one reaches it with a cycle anyway.
+fn dependency_order(p: &Project) -> Vec<usize> {
+    let mut index = HashMap::with_capacity(p.tasks.len());
+    for (row, task) in p.tasks.iter().enumerate() {
+        index.insert(task.id, row);
+    }
+    let mut waiting = vec![0usize; p.tasks.len()];
+    let mut successors = vec![Vec::new(); p.tasks.len()];
+    for (row, task) in p.tasks.iter().enumerate() {
+        for link in &task.preds {
+            let Some(&pred) = index.get(&link.pred) else { continue };
+            if let Some(count) = waiting.get_mut(row) {
+                *count = count.saturating_add(1);
+            }
+            if let Some(next) = successors.get_mut(pred) {
+                next.push(row);
+            }
+        }
+    }
+    let mut ready = BTreeSet::new();
+    for (row, count) in waiting.iter().enumerate() {
+        if *count == 0 {
+            ready.insert(row);
+        }
+    }
+    let mut order = Vec::with_capacity(p.tasks.len());
+    while let Some(row) = ready.pop_first() {
+        order.push(row);
+        for next in successors.get(row).into_iter().flatten() {
+            if let Some(count) = waiting.get_mut(*next) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    ready.insert(*next);
+                }
+            }
+        }
+    }
+    if order.len() == p.tasks.len() { order } else { (0..p.tasks.len()).collect() }
+}
+
+/// Keep usable manual leaf dates through the ordinary scheduler. Its day-based model clamps
+/// pre-project starts and advances days off; summaries must continue to roll up their children.
+/// Run before assignments: missing assignment work then derives from the corrected duration.
+/// Run again after assignments: explicit work and resource calendars must not move the task off
+/// the file's day; intraday assignment details remain governed by the model's day-level dates.
+pub(crate) fn manual_dates(p: &mut Project, rows: &mut [FileRow]) {
+    let outline = Outline::of(p);
+    let mut assignment_rows: HashMap<TaskId, Vec<usize>> = HashMap::new();
+    for (index, assignment) in p.assignments.iter().enumerate() {
+        assignment_rows.entry(assignment.task).or_default().push(index);
+    }
+    let mut resource_calendars: HashMap<model::ResourceId, Calendar> = HashMap::new();
+    let calendar = p.calendar.clone();
+    for (row, file) in rows.iter_mut().enumerate() {
+        if !file.manual {
+            continue;
+        }
+        if outline.is_summary(row) {
+            // Ordinary manual summaries are still roll-ups (the file's summary dates are often
+            // stale).  A non-working endpoint is different: it is an explicit date the reader
+            // must be able to see, so keep the whole supplied span in that case.
+            let has_non_working_endpoint = [file.start, file.finish].into_iter().flatten().any(|date| p.calendar.times_on(date).is_empty());
+            file.pin_start = has_non_working_endpoint && file.start.is_some();
+            file.pin_finish = has_non_working_endpoint && file.finish.is_some();
+            continue;
+        }
+        file.pin_start = file.start.is_some();
+        file.pin_finish = file.finish.is_some();
+        let Some(start) = file.start.filter(|d| d.days_since(p.start).abs() <= MAX_DAYS) else { continue };
+        let Some((task_id, mut duration)) = p.tasks.get_mut(row).map(|task| {
+            task.constraint = Constraint::MustStartOn(start);
+            if file.milestone {
+                task.duration = 0;
+            }
+            (task.id, task.duration)
+        }) else {
+            continue;
+        };
+        // A zero duration remains a milestone even when the file's Finish is inconsistent.
+        let effective_start = start.max(p.start);
+        let finish = file.finish.filter(|d| *d >= effective_start && d.days_since(p.start) <= MAX_DAYS);
+        let finish_at_day_end =
+            finish.is_some_and(|d| file.finish_time.is_some_and(|time| p.calendar.times_on(d).last().is_some_and(|work| time >= work.to)));
+        if file.milestone
+            && finish_at_day_end
+            && finish == Some(effective_start)
+            && let Some(task) = p.tasks.get_mut(row)
+        {
+            task.constraint = Constraint::MustFinishOn(finish.unwrap_or(start));
+        }
+        if duration > 0
+            && let Some(finish) = finish
+        {
+            let before = calendar.minutes_between(effective_start, finish);
+            let through = before.saturating_add(calendar.minutes_on(finish)).min(MAX_MINUTES);
+            // Keep sub-day durations that already reach Finish. Never turn a positive duration
+            // into a milestone when the supplied range has no working time.
+            if through > 0 && (finish_at_day_end || duration <= before || duration > through) {
+                duration = through;
+                if let Some(task) = p.tasks.get_mut(row) {
+                    task.duration = through;
+                }
+            }
+        } else if let Some(file_duration) = (!file.milestone).then_some(file.duration) {
+            // On one file day, a sub-day Duration already reaches the file's day. Restore it
+            // after assignment import, which may have repaired the task from explicit Work.
+            duration = file_duration;
+            if let Some(task) = p.tasks.get_mut(row) {
+                task.duration = duration;
+            }
+        }
+        if !file.milestone && finish == Some(effective_start) && !finish_at_day_end {
+            duration = file.duration;
+            if let Some(task) = p.tasks.get_mut(row) {
+                task.duration = duration;
+            }
+        }
+        if let Some(indices) = assignment_rows.get(&task_id) {
+            for &i in indices {
+                let Some(assignment) = p.assignments.get(i) else { continue };
+                if !matches!(assignment.units, model::Units::Work(_)) {
+                    continue;
+                }
+                let length = if file.milestone || duration == 0 {
+                    0
+                } else if let Some(finish) = finish.filter(|d| *d > effective_start) {
+                    let resource = assignment.resource;
+                    let calendar =
+                        resource_calendars.entry(resource).or_insert_with(|| p.resource_calendar(resource).unwrap_or_else(|_| p.calendar.clone()));
+                    calendar.minutes_between(effective_start, finish).saturating_add(calendar.minutes_on(finish))
+                } else {
+                    duration
+                }
+                .clamp(0, MAX_MINUTES);
+                if let Some(assignment) = p.assignments.get_mut(i) {
+                    assignment.duration = length;
+                }
+            }
+        }
+    }
+}
+
+/// Makes the date pins visible to the model scheduler while the import is being assembled.  The
+/// opaque MSPDI capture later copies this map into the final preserved object.
+pub(crate) fn set_date_pins(p: &mut Project, rows: &[FileRow]) {
+    p.mspdi.schedule_pins.clear();
+    for (row, file) in rows.iter().enumerate() {
+        if (!file.pin_start && !file.pin_finish) || row >= p.tasks.len() {
+            continue;
+        }
+        let Some(id) = p.tasks.get(row).map(|task| task.id) else { continue };
+        p.mspdi
+            .schedule_pins
+            .insert(id, model::ImportedTaskDates { start: file.start, finish: file.finish, pin_start: file.pin_start, pin_finish: file.pin_finish });
+    }
 }
 
 impl FileRow {
@@ -81,10 +422,18 @@ impl FileRow {
 
     /// The task's `Start` or `Finish` in the file.
     pub(crate) fn date_field(&mut self, name: &str, text: &str) {
-        let d = text.trim().get(..10).and_then(|d| d.parse().ok());
+        let text = text.trim();
+        let d = text.get(..10).and_then(|d| d.parse().ok());
+        let time = text.split_once('T').and_then(|(_, time)| clock(time, false));
         match name {
-            "Start" => self.start = d,
-            "Finish" => self.finish = d,
+            "Start" => {
+                self.start = d;
+                self.start_time = time;
+            }
+            "Finish" => {
+                self.finish = d;
+                self.finish_time = time;
+            }
             _ => {}
         }
     }
@@ -362,11 +711,11 @@ fn lag(p: &Project, l: &FileLink, from: usize, to: usize, options: &Options, n: 
     (lag.clamp(-MAX_MINUTES, MAX_MINUTES), unit)
 }
 
-/// Schedules `p` and compares each task's Start and Finish with the file's (where the file gives
-/// them), a line for each task whose dates differ, up to [`MAX_EACH_LINES`] and a line for the rest.
+/// Compares auto tasks' scheduled Start and Finish with the file's, up to [`MAX_EACH_LINES`]
+/// individual differences and a line for the rest. Manual tasks share their conversion note.
 pub(crate) fn date_lines(p: &Project, rows: &[FileRow]) -> Vec<ReportLine> {
     const FEATURE: &str = "Start and finish";
-    if rows.iter().all(|r| r.start.is_none() && r.finish.is_none()) {
+    if rows.iter().all(|r| r.manual || (r.start.is_none() && r.finish.is_none())) {
         return Vec::new();
     }
     let s = match model::schedule(p) {
@@ -383,6 +732,9 @@ pub(crate) fn date_lines(p: &Project, rows: &[FileRow]) -> Vec<ReportLine> {
     let mut out = Vec::new();
     let mut more = 0usize;
     for (row, (t, r)) in p.tasks.iter().zip(rows).enumerate() {
+        if r.manual {
+            continue;
+        }
         let Some(ours) = s.tasks.get(&t.id) else { continue };
         let differs = r.start.is_some_and(|d| d != ours.start) || r.finish.is_some_and(|d| d != ours.finish);
         if !differs {

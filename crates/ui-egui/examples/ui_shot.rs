@@ -35,6 +35,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    projectcraft_ui_egui::i18n::set_current(projectcraft_ui_egui::i18n::Lang::Russian);
     let arg = std::env::args().nth(1).ok_or("usage: ui_shot out_dir | script.jsonl")?;
     let lines: Vec<Value> = if arg.ends_with(".jsonl") {
         let script = std::fs::read_to_string(&arg).map_err(|e| format!("{arg}: {e}"))?;

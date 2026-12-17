@@ -47,7 +47,7 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 /// The files a request lists: projects, and for Open also the files ProjectCraft imports.
 pub(crate) fn listed_extensions(request: FileRequest) -> &'static [&'static str] {
     match request {
-        FileRequest::Open => &[EXTENSION, "xml", "csv"],
+        FileRequest::Open => &[EXTENSION, "xml", "csv", "mpp", "mpt"],
         FileRequest::SaveAs => &[EXTENSION],
         FileRequest::Export(f) => match f {
             Format::Mspdi => &["xml"],

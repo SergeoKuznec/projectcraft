@@ -142,6 +142,11 @@ fn ours(path: &[String]) -> bool {
 }
 
 impl Reader {
+    /// The source calendar UID for each retained resource, indexed by its MSPDI UID.
+    pub(super) fn resource_calendar_uids(&self) -> BTreeMap<ResourceId, i64> {
+        self.resources.iter().filter_map(|resource| Some((ResourceId(u32::try_from(resource.uid?).ok()?), resource.calendar?))).collect()
+    }
+
     /// An element opened; whether it was one of these collections'.
     pub(super) fn open(&mut self, path: &[String]) -> bool {
         if !ours(path) {
@@ -337,7 +342,7 @@ impl ResNote {
     /// Outcome, feature and why.
     fn line(self) -> (Outcome, &'static str, &'static str) {
         use Outcome::*;
-        const TABLE: &str = "ProjectCraft holds one set of rates per resource (table A); this table's rates are dropped";
+        const TABLE: &str = "kept for export, not shown here";
         match self {
             ResNote::Name => (
                 Converted,
@@ -367,24 +372,14 @@ impl ResNote {
             ResNote::NoWorkingWeekday => {
                 (Converted, "Resource working week", "the resource's calendar has no working weekday; it is scheduled on the project calendar")
             }
-            ResNote::CalendarFull => (
-                Dropped,
-                "Resource calendar exceptions",
-                "the file's resource calendars hold more exception days than ProjectCraft takes in one import; these resources' own exceptions are dropped",
-            ),
-            ResNote::TableB => (Dropped, "Cost rate table B", TABLE),
-            ResNote::TableC => (Dropped, "Cost rate table C", TABLE),
-            ResNote::TableD => (Dropped, "Cost rate table D", TABLE),
-            ResNote::TableE => (Dropped, "Cost rate table E", TABLE),
-            ResNote::RatesOverTime => {
-                (Dropped, "Rates over time", "the resource's rates change on later dates; ProjectCraft holds one set, the resource's current rates")
-            }
-            ResNote::Availability => {
-                (Dropped, "Resource availability", "availability that changes over time; ProjectCraft holds one Max Units for all time")
-            }
-            ResNote::Details => {
-                (Dropped, "Resource details", "e-mail addresses, notes, hyperlinks, codes and accounts; ProjectCraft holds no contact details")
-            }
+            ResNote::CalendarFull => (KeptForExport, "Resource calendar exceptions", "kept for export, not shown here"),
+            ResNote::TableB => (KeptForExport, "Cost rate table B", TABLE),
+            ResNote::TableC => (KeptForExport, "Cost rate table C", TABLE),
+            ResNote::TableD => (KeptForExport, "Cost rate table D", TABLE),
+            ResNote::TableE => (KeptForExport, "Cost rate table E", TABLE),
+            ResNote::RatesOverTime => (KeptForExport, "Rates over time", "kept for export, not shown here"),
+            ResNote::Availability => (KeptForExport, "Resource availability", "kept for export, not shown here"),
+            ResNote::Details => (KeptForExport, "Resource details", "kept for export, not shown here"),
         }
     }
 }
@@ -439,9 +434,9 @@ impl AsgNote {
         let (outcome, feature, why) = match self {
             AsgNote::Contour(c) => {
                 return (
-                    Converted,
+                    KeptForExport,
                     format!("Work contour: {}", CONTOURS.get(c).copied().unwrap_or("Unknown")),
-                    "ProjectCraft spreads an assignment's work evenly over its duration; made flat (Project stretches a contoured assignment, so it may now finish sooner)",
+                    "kept for export, not shown here",
                 );
             }
             AsgNote::Units => (
@@ -462,10 +457,10 @@ impl AsgNote {
                 "Variable material consumption",
                 "a material used at a rate over the task's duration; read as a fixed quantity of the file's units",
             ),
-            AsgNote::Overtime => (Dropped, "Overtime work", "ProjectCraft doesn't schedule overtime yet; all the work is regular work"),
-            AsgNote::Delay => (Dropped, "Assignment delay", "each assignment starts with its task in ProjectCraft"),
-            AsgNote::Progress => (Dropped, "Assignment progress", "tracking comes in a later version"),
-            AsgNote::Timephased => (Dropped, "Assignment timephased data", "ProjectCraft works out each day's work itself"),
+            AsgNote::Overtime => (KeptForExport, "Overtime work", "kept for export, not shown here"),
+            AsgNote::Delay => (KeptForExport, "Assignment delay", "kept for export, not shown here"),
+            AsgNote::Progress => (KeptForExport, "Assignment progress", "kept for export, not shown here"),
+            AsgNote::Timephased => (KeptForExport, "Assignment timephased data", "kept for export, not shown here"),
         };
         (outcome, feature.to_owned(), why)
     }

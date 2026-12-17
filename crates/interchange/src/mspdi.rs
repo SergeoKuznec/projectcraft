@@ -9,20 +9,22 @@
 //! outline level and duration (in the unit its `DurationFormat` gives), constraint, deadline, task
 //! type, effort-driven setting and fixed cost ([`fields`]), priority and leveling delay; the currency (`CurrencyCode`,
 //! `CurrencySymbol`, `CurrencyDigits`); and the resources, their calendars, the assignments and
-//! their costs ([`resources`]). Other base calendars and task calendars are dropped, a report
-//! line each. The project summary task (UID 0) is skipped:
-//! ProjectCraft rolls the project up itself. Everything else that the file holds and the project
-//! can't is a report line.
+//! their costs ([`resources`]). Other base calendars and task calendars are retained as opaque XML
+//! for export, with a report line each. The project summary task (UID 0) is skipped: ProjectCraft
+//! rolls the project up itself. Unsupported fields are bounded and retained when their owner can
+//! still be matched on export; fields that cannot be retained remain report lines.
 //!
 //! Durations are `xs:duration` values; Project writes them in hours, minutes and seconds
 //! (`PT16H0M0S` is two 8-hour days). A day component (`P1D`) is 24 hours, as `xs:duration` has
 //! it; years and months are refused as unreadable, having no fixed length.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::model::{
-    self, Calendar, Constraint, Currency, DEFAULT_CURRENCY_CODE, Date, DurationUnit, MAX_CURRENCY_DIGITS, MAX_MINUTES, MAX_OUTLINE_LEVEL, MAX_TASKS,
-    MINUTES_IN_DAY, Options, Outline, Project, ResourceCalendar, Task, TaskId, TaskType, WorkingTime,
+    self, BaselineTask, Calendar, Constraint, Currency, CustomColumnSource, CustomFieldType, CustomRawValue, DEFAULT_CURRENCY_CODE, Date,
+    DurationUnit, MAX_CURRENCY_DIGITS, MAX_MINUTES, MAX_OUTLINE_LEVEL, MAX_TASKS, MINUTES_IN_DAY, MspdiPreserved, Options, Outline, PreservedElement,
+    PreservedObject, PreservedTask, Project, ResourceCalendar, Task, TaskId, TaskType, WorkingTime,
 };
 use crate::mspdi_links::{self, FileRow};
 use crate::xml::{self, Visitor};
@@ -45,6 +47,10 @@ const MAX_EXCEPTION_STEPS: u64 = 2_000_000;
 const NAMED_CALENDARS: usize = 50;
 /// Tasks named in one report line before "and n more".
 const NAMED_IN_LINE: usize = 3;
+/// A project file may define many fields, but a ProjectCraft project has this many custom columns.
+const MAX_CUSTOM_DEFINITIONS: usize = model::MAX_CUSTOM_COLUMNS.saturating_mul(4);
+/// A task can repeat or flood its ExtendedAttribute collection; keep one extra to report overflow.
+const MAX_CUSTOM_VALUES_PER_TASK: usize = model::MAX_CUSTOM_COLUMNS.saturating_add(1);
 
 /// Whether the root element is MSPDI's: `Project`, in the MSPDI namespace or none.
 fn root_is_mspdi(name: &str, ns: Option<&str>) -> Result<(), ImportError> {
@@ -64,8 +70,10 @@ pub(crate) fn import(bytes: &[u8]) -> Result<Import, ImportError> {
     let text = xml::text_of(bytes)?;
     let (name, ns) = xml::root(text)?;
     root_is_mspdi(&name, ns.as_deref())?;
+    let captured = xml::preserved_objects(text)?;
     let mut file = FileProject::default();
     xml::walk(text, &mut file)?;
+    file.captured = captured;
     file.into_import()
 }
 
@@ -92,10 +100,11 @@ enum Note {
     LevelingDelay,
     Timephased,
     Subproject,
+    PercentComplete,
 }
 
 impl Note {
-    const ALL: [Note; 19] = [
+    const ALL: [Note; 20] = [
         Note::NoDuration,
         Note::BadDuration,
         Note::NegativeDuration,
@@ -115,6 +124,7 @@ impl Note {
         Note::LevelingDelay,
         Note::Timephased,
         Note::Subproject,
+        Note::PercentComplete,
     ];
 
     fn bit(self) -> u32 {
@@ -134,26 +144,25 @@ impl Note {
                 "Elapsed duration",
                 "ProjectCraft counts durations in working time, so the elapsed span is the same number of working units (3ed becomes 3d, for example)",
             ),
-            Note::Estimated => (Dropped, "Estimated duration (?)", "ProjectCraft has no estimate mark; the duration is kept"),
+            Note::Estimated => (KeptForExport, "Estimated duration (?)", "kept for export, not shown here"),
             Note::Outline => (Converted, "Outline level", "deeper than the row above allows; moved up to fit the outline"),
-            Note::Manual => (Converted, "Manually scheduled", "auto-scheduled: ProjectCraft schedules every task"),
-            Note::Recurring => {
-                (Dropped, "Recurring task", "the recurrence is dropped; its occurrences are imported as ordinary tasks under a summary task")
-            }
-            Note::Progress => (Dropped, "Progress (actuals, % complete)", "tracking comes in a later version"),
-            Note::Baseline => (Dropped, "Baselines", "baselines come in a later version"),
-            Note::Notes => (Dropped, "Notes", "ProjectCraft doesn't hold task notes yet"),
-            Note::Hyperlink => (Dropped, "Hyperlink", "ProjectCraft doesn't hold hyperlinks yet"),
-            Note::CustomFields => (Dropped, "Custom fields", "ProjectCraft doesn't hold custom fields yet"),
-            Note::OutlineCodes => (Dropped, "Outline codes", "ProjectCraft doesn't hold custom outline codes yet"),
+            Note::Manual => (KeptForExport, "Manually scheduled", "kept for export, not shown here"),
+            Note::Recurring => (KeptForExport, "Recurring task", "kept for export, not shown here"),
+            Note::Progress => (KeptForExport, "Progress (actuals, work and physical % complete)", "kept for export, not shown here"),
+            Note::PercentComplete => (Converted, "Percent complete", "unreadable or outside 0 to 100; imported as 0"),
+            Note::Baseline => (KeptForExport, "Baselines", "kept for export, not shown here"),
+            Note::Notes => (KeptForExport, "Notes", "kept for export, not shown here"),
+            Note::Hyperlink => (KeptForExport, "Hyperlink", "kept for export, not shown here"),
+            Note::CustomFields => (KeptForExport, "Custom fields", "kept for export, not shown here"),
+            Note::OutlineCodes => (KeptForExport, "Outline codes", "kept for export, not shown here"),
             Note::Priority => (Converted, "Priority", "unreadable or outside 0 to 1,000; brought within it (500 if unreadable)"),
             Note::LevelingDelay => (
                 Converted,
                 "Leveling delay",
                 "elapsed, a percentage, negative, unreadable or longer than ProjectCraft holds; read as working time within 0 to 100,000 days (an elapsed span as the same number of working units, a percentage or an unreadable one as none)",
             ),
-            Note::Timephased => (Dropped, "Timephased data", "ProjectCraft works out each day's work itself"),
-            Note::Subproject => (Dropped, "Inserted project", "inserted projects are imported as ordinary tasks"),
+            Note::Timephased => (KeptForExport, "Timephased data", "kept for export, not shown here"),
+            Note::Subproject => (KeptForExport, "Inserted project", "kept for export, not shown here"),
         }
     }
 }
@@ -161,6 +170,7 @@ impl Note {
 /// A task as the file has it, with the fields read so far.
 #[derive(Debug, Default)]
 struct FileTask {
+    percent_complete: u8,
     uid: Option<i64>,
     id: Option<i64>,
     name: String,
@@ -168,6 +178,7 @@ struct FileTask {
     duration: Option<String>,
     format: Option<i64>,
     null: bool,
+    milestone: bool,
     /// Its own calendar's UID (`-1`, none, is left out).
     calendar: Option<i64>,
     /// [`Note`] bits.
@@ -181,6 +192,44 @@ struct FileTask {
     /// `LevelingDelay`, in tenths of a minute, and `LevelingDelayFormat`, the unit it shows in.
     leveling_delay: Option<String>,
     leveling_delay_format: Option<i64>,
+    extended_attributes: Vec<FileCustomValue>,
+    custom_values_overflow: usize,
+    baseline: Option<FileBaseline>,
+    baseline_zero: Option<FileBaseline>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct FileBaseline {
+    number: Option<i64>,
+    start: Option<Date>,
+    finish: Option<Date>,
+    cost: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct FileCustomDefinition {
+    field_id: Option<String>,
+    field_name: Option<String>,
+    cf_type: Option<i64>,
+    alias: Option<String>,
+    duration_format: Option<i64>,
+    lookup_values: Vec<model::CustomLookupValue>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct FileCustomValue {
+    field_id: Option<String>,
+    value: Option<String>,
+    value_id: Option<String>,
+    value_guid: Option<String>,
+    duration_format: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+struct FileLookupValue {
+    id: Option<String>,
+    value: Option<String>,
+    description: Option<String>,
 }
 
 impl FileTask {
@@ -282,10 +331,18 @@ struct FileProject {
     /// The resources and assignments ([`resources`]).
     res: resources::Reader,
     custom_fields: usize,
+    custom_definitions: Vec<FileCustomDefinition>,
+    custom_definitions_overflow: usize,
+    custom_definition: Option<FileCustomDefinition>,
+    lookup_value: Option<FileLookupValue>,
     outline_codes: usize,
     /// Links kept, and links past [`mspdi_links::MAX_FILE_LINKS`], only counted.
     links: usize,
     links_overflow: usize,
+    /// Bounded complete MSPDI objects from which opaque children are retained after conversion.
+    captured: Vec<xml::Captured>,
+    /// Source calendar UIDs used by resources; resource calendar details follow generated calendars.
+    source_resource_calendars: BTreeMap<model::ResourceId, i64>,
 }
 
 fn is(path: &[String], pattern: &[&str]) -> bool {
@@ -310,6 +367,10 @@ const EXCEPTION: &[&str] = &["Project", "Calendars", "Calendar", "Exceptions", "
 const EXCEPTION_PERIOD: &[&str] = &["Project", "Calendars", "Calendar", "Exceptions", "Exception", "TimePeriod"];
 const EXCEPTION_TIME: &[&str] = &["Project", "Calendars", "Calendar", "Exceptions", "Exception", "WorkingTimes", "WorkingTime"];
 const WORK_WEEK: &[&str] = &["Project", "Calendars", "Calendar", "WorkWeeks", "WorkWeek"];
+const CUSTOM_DEFINITION: &[&str] = &["Project", "ExtendedAttributes", "ExtendedAttribute"];
+const CUSTOM_LOOKUP_VALUE: &[&str] = &["Project", "ExtendedAttributes", "ExtendedAttribute", "ValueList", "Value"];
+const TASK_CUSTOM_VALUE: &[&str] = &["Project", "Tasks", "Task", "ExtendedAttribute"];
+const BASELINE: &[&str] = &["Project", "Tasks", "Task", "Baseline"];
 
 fn int(text: &str) -> Option<i64> {
     text.trim().parse().ok()
@@ -335,6 +396,30 @@ fn text_field(text: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
+fn custom_value_field(value: &mut FileCustomValue, name: &str, text: &str) {
+    match name {
+        "FieldID" => value.field_id = custom_text(text),
+        "Value" => value.value = custom_text(text),
+        "ValueID" => value.value_id = custom_text(text),
+        "ValueGUID" => value.value_guid = custom_text(text),
+        "DurationFormat" => value.duration_format = int(text),
+        _ => {}
+    }
+}
+
+fn custom_text(text: &str) -> Option<String> {
+    let t = text.trim();
+    let mut end = 0;
+    for (index, character) in t.char_indices() {
+        let next = index.saturating_add(character.len_utf8());
+        if next > model::MAX_CUSTOM_VALUE {
+            break;
+        }
+        end = next;
+    }
+    (!t.is_empty()).then(|| t[..end].to_owned())
+}
+
 impl Visitor for FileProject {
     fn open(&mut self, path: &[String]) -> Result<(), ImportError> {
         if self.res.open(path) {
@@ -342,14 +427,31 @@ impl Visitor for FileProject {
         }
         if is(path, TASK) {
             self.task = Some(FileTask::default());
+        } else if is(path, BASELINE) {
+            if let Some(task) = self.task.as_mut() {
+                task.baseline = Some(FileBaseline::default());
+            }
+        } else if is(path, TASK_CUSTOM_VALUE) {
+            if let Some(task) = self.task.as_mut()
+                && task.extended_attributes.len() < MAX_CUSTOM_VALUES_PER_TASK
+            {
+                task.extended_attributes.push(FileCustomValue::default());
+            } else if let Some(task) = self.task.as_mut() {
+                task.custom_values_overflow = task.custom_values_overflow.saturating_add(1);
+            }
+        } else if is(path, CUSTOM_DEFINITION) {
+            self.custom_fields = self.custom_fields.saturating_add(1);
+            self.custom_definition = Some(FileCustomDefinition::default());
+        } else if is(path, CUSTOM_LOOKUP_VALUE) {
+            self.lookup_value = Some(FileLookupValue::default());
         } else if let (Some(name), Some(task)) = (child(path, TASK), self.task.as_mut()) {
             let note = match name {
                 "PredecessorLink" => {
                     task.row.open_link();
                     None
                 }
-                "Baseline" => Some(Note::Baseline),
-                "ExtendedAttribute" | "EnterpriseExtendedAttribute" => Some(Note::CustomFields),
+                "Baseline" => None,
+                "EnterpriseExtendedAttribute" => Some(Note::CustomFields),
                 "OutlineCode" => Some(Note::OutlineCodes),
                 "TimephasedData" => Some(Note::Timephased),
                 "Project" => Some(Note::Subproject),
@@ -382,7 +484,46 @@ impl Visitor for FileProject {
         if self.res.close(path, text) {
             return Ok(());
         }
-        if is(path, TASK) {
+        if is(path, TASK_CUSTOM_VALUE) {
+            // Empty ExtendedAttribute elements do not carry a usable value and should not create
+            // a column merely because a damaged file mentioned one.
+            if let Some(task) = self.task.as_mut()
+                && let Some(value) = task.extended_attributes.last()
+                && value.field_id.is_none()
+                && value.value.is_none()
+                && value.value_id.is_none()
+                && value.value_guid.is_none()
+            {
+                task.extended_attributes.pop();
+            }
+        } else if is(path, CUSTOM_LOOKUP_VALUE) {
+            if let (Some(definition), Some(value)) = (self.custom_definition.as_mut(), self.lookup_value.take())
+                && definition.lookup_values.len() < model::MAX_CUSTOM_LOOKUP_VALUES
+            {
+                let description = value.description.or_else(|| value.value.clone());
+                if let (Some(id), Some(raw), Some(description)) = (value.id, value.value, description) {
+                    definition.lookup_values.push(model::CustomLookupValue { id, value: raw, description });
+                }
+            }
+        } else if is(path, CUSTOM_DEFINITION) {
+            if let Some(definition) = self.custom_definition.take() {
+                if self.custom_definitions.len() < MAX_CUSTOM_DEFINITIONS {
+                    self.custom_definitions.push(definition);
+                } else {
+                    self.custom_definitions_overflow = self.custom_definitions_overflow.saturating_add(1);
+                }
+            }
+        } else if is(path, BASELINE) {
+            if let Some(task) = self.task.as_mut()
+                && let Some(baseline) = task.baseline.take()
+            {
+                if baseline.number == Some(0) {
+                    task.baseline_zero = Some(baseline);
+                } else {
+                    task.note(Note::Baseline);
+                }
+            }
+        } else if is(path, TASK) {
             if let Some(t) = self.task.take() {
                 if self.tasks.len() >= MAX_TASKS.saturating_add(1) {
                     return Err(ImportError::TooManyTasks);
@@ -396,6 +537,40 @@ impl Visitor for FileProject {
         } else if let Some(name) = child(path, LINK) {
             if let Some(t) = self.task.as_mut() {
                 t.row.link_field(name, text);
+            }
+        } else if let Some(name) = child(path, TASK_CUSTOM_VALUE) {
+            if let Some(value) = self.task.as_mut().and_then(|task| task.extended_attributes.last_mut()) {
+                custom_value_field(value, name, text);
+            }
+        } else if let Some(name) = child(path, CUSTOM_LOOKUP_VALUE) {
+            if let Some(value) = self.lookup_value.as_mut() {
+                match name {
+                    "ID" => value.id = custom_text(text),
+                    "Value" => value.value = custom_text(text),
+                    "Description" => value.description = custom_text(text),
+                    _ => {}
+                }
+            }
+        } else if let Some(name) = child(path, CUSTOM_DEFINITION) {
+            if let Some(definition) = self.custom_definition.as_mut() {
+                match name {
+                    "FieldID" => definition.field_id = custom_text(text),
+                    "FieldName" => definition.field_name = custom_text(text),
+                    "CFType" => definition.cf_type = int(text),
+                    "Alias" => definition.alias = custom_text(text),
+                    "DurationFormat" => definition.duration_format = int(text),
+                    _ => {}
+                }
+            }
+        } else if let Some(name) = child(path, BASELINE) {
+            if let Some(baseline) = self.task.as_mut().and_then(|task| task.baseline.as_mut()) {
+                match name {
+                    "Number" => baseline.number = int(text),
+                    "Start" => baseline.start = date_of(text),
+                    "Finish" => baseline.finish = date_of(text),
+                    "Cost" => baseline.cost = text_field(text),
+                    _ => {}
+                }
             }
         } else if let Some(name) = child(path, TASK) {
             self.task_field(name, text);
@@ -474,6 +649,191 @@ impl Visitor for FileProject {
         }
         Ok(())
     }
+}
+
+fn push_element(object: &mut PreservedObject, captured: xml::Captured, _source_order: usize) {
+    if captured.xml.len() <= model::MAX_PRESERVED_ELEMENT_BYTES {
+        object.elements.push(PreservedElement { name: captured.name.clone(), xml: Arc::from(captured.xml), order: preserved_order(&captured.name) });
+    }
+}
+
+/// A stable schema bucket for opaque children. The source position is not stable because the
+/// exporter writes modelled children too; equal buckets retain their source order stably.
+fn preserved_order(name: &str) -> u32 {
+    match name {
+        "Manual" => 10,
+        "Start" | "Finish" => 20,
+        "Stop" | "Resume" | "ResumeValid" => 30,
+        "EffortDriven" | "Recurring" | "OverAllocated" | "Estimated" => 40,
+        "EarlyStart" | "EarlyFinish" | "LateStart" | "LateFinish" | "StartVariance" | "FinishVariance" | "WorkVariance" | "FreeSlack" => 50,
+        "PercentWorkComplete" | "PhysicalPercentComplete" | "EarnedValueMethod" => 60,
+        "ActualStart" | "ActualFinish" | "ActualDuration" | "ActualCost" | "ActualWork" | "ActualOvertimeWork" | "ActualOvertimeCost" => 70,
+        "RemainingDuration" | "RemainingCost" | "RemainingWork" | "RemainingOvertimeCost" | "RemainingOvertimeWork" => 80,
+        "CalendarUID" => 85,
+        "Notes" | "Hyperlink" | "HyperlinkAddress" | "HyperlinkSubAddress" => 90,
+        "Baseline" => 100,
+        "OutlineCode" | "EnterpriseExtendedAttribute" => 110,
+        "TimephasedData" => 120,
+        "WorkWeeks" => 20,
+        _ => 1_000,
+    }
+}
+
+fn project_field_is_modelled(name: &str) -> bool {
+    matches!(
+        name,
+        "Name"
+            | "Title"
+            | "StartDate"
+            | "CalendarUID"
+            | "MinutesPerDay"
+            | "MinutesPerWeek"
+            | "DaysPerMonth"
+            | "ScheduleFromStart"
+            | "WeekStartDay"
+            | "SaveVersion"
+            | "FinishDate"
+            | "CurrencyCode"
+            | "CurrencySymbol"
+            | "CurrencyDigits"
+            | "DefaultTaskType"
+            | "NewTasksEffortDriven"
+            | "Tasks"
+            | "Calendars"
+            | "Resources"
+            | "Assignments"
+            | "ExtendedAttributes"
+    )
+}
+
+fn task_field_is_preserved(name: &str, manual: bool, computed_ok: bool) -> bool {
+    if !computed_ok && task_field_is_computed(name) {
+        return false;
+    }
+    if matches!(name, "Manual") {
+        return true;
+    }
+    if matches!(name, "Start" | "Finish") {
+        return manual;
+    }
+    !matches!(
+        name,
+        "UID"
+            | "ID"
+            | "Name"
+            | "Type"
+            | "OutlineLevel"
+            | "Priority"
+            | "Start"
+            | "Finish"
+            | "Duration"
+            | "DurationFormat"
+            | "EffortDriven"
+            | "Milestone"
+            | "Summary"
+            | "Critical"
+            | "FixedCost"
+            | "PercentComplete"
+            | "Cost"
+            | "ConstraintType"
+            | "ConstraintDate"
+            | "Deadline"
+            | "LevelingDelay"
+            | "LevelingDelayFormat"
+            | "TotalSlack"
+            | "PredecessorLink"
+            | "ExtendedAttribute"
+    )
+}
+
+fn task_field_is_computed(name: &str) -> bool {
+    matches!(
+        name,
+        "Stop"
+            | "Resume"
+            | "ResumeValid"
+            | "EarlyStart"
+            | "EarlyFinish"
+            | "LateStart"
+            | "LateFinish"
+            | "StartVariance"
+            | "FinishVariance"
+            | "WorkVariance"
+            | "FreeSlack"
+            | "TotalSlack"
+            | "Critical"
+            | "PreLeveledStart"
+            | "PreLeveledFinish"
+            | "TimephasedData"
+    )
+}
+
+fn resource_field_is_preserved(name: &str) -> bool {
+    !matches!(
+        name,
+        "UID"
+            | "ID"
+            | "Name"
+            | "Type"
+            | "Initials"
+            | "Group"
+            | "MaterialLabel"
+            | "MaxUnits"
+            | "StandardRate"
+            | "StandardRateFormat"
+            | "OvertimeRate"
+            | "OvertimeRateFormat"
+            | "CostPerUse"
+            | "AccrueAt"
+            | "CalendarUID"
+            | "IsCostResource"
+    )
+}
+
+fn assignment_field_is_preserved(name: &str) -> bool {
+    !matches!(name, "TaskUID" | "ResourceUID" | "Units" | "Work" | "Cost")
+}
+
+fn calendar_field_is_preserved(name: &str) -> bool {
+    !matches!(name, "UID" | "Name" | "IsBaseCalendar" | "BaseCalendarUID" | "WeekDays" | "Exceptions")
+}
+
+pub(crate) fn task_guard(p: &Project, task: &Task) -> Vec<String> {
+    let assignments = p.assignments_of(task.id).map(assignment_guard).collect::<Vec<_>>().join("|");
+    vec![
+        task.name.clone(),
+        task.duration.to_string(),
+        format!("{:?}", task.duration_unit),
+        format!("{:?}", task.preds),
+        format!("{:?}", task.constraint),
+        task.outline_level.to_string(),
+        task.deadline.map_or_else(String::new, |d| d.to_string()),
+        format!("{:?}", task.task_type),
+        task.effort_driven.to_string(),
+        task.priority.to_string(),
+        task.leveling_delay.to_string(),
+        assignments,
+    ]
+}
+
+pub(crate) fn resource_guard(resource: &model::Resource) -> Vec<String> {
+    vec![
+        resource.name.clone(),
+        resource.initials.clone(),
+        resource.group.clone(),
+        format!("{:?}", resource.kind),
+        resource.max_units.to_string(),
+        resource.material_label.clone(),
+        resource.standard_rate.to_string(),
+        resource.overtime_rate.to_string(),
+        resource.cost_per_use.to_string(),
+        format!("{:?}", resource.accrue_at),
+        format!("{:?}", resource.calendar),
+    ]
+}
+
+pub(crate) fn assignment_guard(assignment: &model::Assignment) -> String {
+    format!("{:?}:{}:{}", assignment.units, assignment.work, assignment.duration)
 }
 
 fn exception_field(e: &mut FileException, name: &str, text: &str) {
@@ -588,6 +948,10 @@ impl FileProject {
                 t.null = truthy(text);
                 None
             }
+            "Milestone" => {
+                t.milestone = truthy(text);
+                None
+            }
             "Start" | "Finish" => {
                 t.row.date_field(name, text);
                 if let Some(d) = date_of(text).filter(|_| name == "Start") {
@@ -602,7 +966,17 @@ impl FileProject {
                 t.calendar = int(text).filter(|c| *c != -1);
                 None
             }
-            "PercentComplete" | "PercentWorkComplete" | "PhysicalPercentComplete" => nonzero(text).then_some(Note::Progress),
+            "PercentComplete" => match int(text).and_then(|n| model::check_percent_complete(n).ok()) {
+                Some(percent) => {
+                    t.percent_complete = percent;
+                    None
+                }
+                None => {
+                    t.percent_complete = 0;
+                    Some(Note::PercentComplete)
+                }
+            },
+            "PercentWorkComplete" | "PhysicalPercentComplete" => nonzero(text).then_some(Note::Progress),
             "ActualStart" | "ActualFinish" => text_field(text).map(|_| Note::Progress),
             "ActualDuration" | "ActualWork" | "ActualOvertimeWork" => duration_minutes(text).is_some_and(|m| m != 0).then_some(Note::Progress),
             "ActualCost" | "ActualOvertimeCost" => nonzero(text).then_some(Note::Progress),
@@ -651,22 +1025,214 @@ impl FileProject {
         }
         p.currency = currency(f, &mut lines);
         p.calendar = self.calendar(&mut lines);
-        let (tasks, task_lines, on, rows) = tasks(std::mem::take(&mut self.tasks), &p.options, p.start, p.currency.digits, &p.calendar)?;
+        let (tasks, task_lines, on, mut rows, custom_values, baseline_values) =
+            tasks(std::mem::take(&mut self.tasks), &p.options, p.start, p.currency.digits, &p.calendar)?;
         lines.extend(task_lines);
         let resource_calendars = self.res.calendar_uids();
+        self.source_resource_calendars = self.res.resource_calendar_uids();
         lines.extend(self.other_calendars(&tasks, &on, &resource_calendars));
         let built = self.resource_calendars(&resource_calendars, &p.calendar);
         let count = tasks.len();
         p.next_id = tasks.iter().map(|t| t.id.0).max().unwrap_or(0).saturating_add(1);
         p.tasks = tasks;
-        lines.extend(self.collections());
+        let baseline_tasks =
+            baseline_values.into_iter().enumerate().filter_map(|(row, value)| value.and_then(|value| p.tasks.get(row).map(|task| (task.id, value))));
+        let baseline_tasks: BTreeMap<_, _> = baseline_tasks.collect();
+        if !baseline_tasks.is_empty() {
+            p.baseline = Some(model::Baseline { tasks: baseline_tasks });
+            lines.push(line(Outcome::Converted, "Baseline 0", "Project", "Baseline 0 was imported as the original plan."));
+        }
+        lines.extend(apply_custom_fields(&mut p, &self.custom_definitions, self.custom_definitions_overflow, &custom_values));
+        if self.custom_fields > self.custom_definitions.len().saturating_add(self.custom_definitions_overflow) {
+            lines.push(line(
+                Outcome::Dropped,
+                "Custom fields",
+                &plural(self.custom_fields.saturating_sub(self.custom_definitions.len()), "definition"),
+                "the definitions could not be read as custom task fields",
+            ));
+        }
         lines.extend(outline_lines(&mut p));
+        // Establish manual durations before assignments are built, so an assignment without an
+        // explicit Work value derives it from the file's Start/Finish span.
+        mspdi_links::manual_dates(&mut p, &mut rows);
+        mspdi_links::set_date_pins(&mut p, &rows);
         lines.extend(mspdi_links::links(&mut p, &rows, self.links_overflow));
         let uids: Vec<Option<i64>> = rows.iter().map(|r| r.uid).collect();
         lines.extend(resources::apply(&mut p, std::mem::take(&mut self.res), &uids, &built));
+        // Assignments can repair a task's duration from explicit Work. Apply manual file dates
+        // after that repair so a manual task's file dates remain authoritative, including when a
+        // resource calendar or assignment work disagrees with the file's Duration.
+        mspdi_links::manual_dates(&mut p, &mut rows);
+        mspdi_links::set_date_pins(&mut p, &rows);
+        lines.extend(mspdi_links::pin_unlinked_starts(&mut p, &mut rows));
+        mspdi_links::set_date_pins(&mut p, &rows);
+        lines.extend(mspdi_links::interrupted_finishes(&mut p, &mut rows));
+        mspdi_links::set_date_pins(&mut p, &rows);
         lines.extend(mspdi_links::date_lines(&p, &rows));
+        let schedule = model::schedule(&p).ok();
+        self.preserve_opaque(&mut p, &rows, schedule.as_ref())?;
         lines.sort_by_key(|l| l.outcome);
         Ok(Import { project: p, report: ImportReport { format: Format::Mspdi, tasks: count, lines } })
+    }
+
+    /// Retains only children the model did not take over. Complete non-project calendars remain
+    /// whole because their weekday/exception semantics are not represented by the model.
+    fn preserve_opaque(&mut self, p: &mut Project, rows: &[FileRow], schedule: Option<&model::Schedule>) -> Result<(), ImportError> {
+        let mut kept = MspdiPreserved { schedule_pins: p.mspdi.schedule_pins.clone(), ..MspdiPreserved::default() };
+        let mut task_caps = Vec::new();
+        let mut resource_caps = Vec::new();
+        let mut assignment_caps = Vec::new();
+        let mut calendar_caps = Vec::new();
+        for captured in std::mem::take(&mut self.captured) {
+            match captured.parent.as_slice() {
+                [project] if project == "Project" => {
+                    if !project_field_is_modelled(&captured.name) {
+                        let order = kept.project.elements.len();
+                        push_element(&mut kept.project, captured, order);
+                    }
+                }
+                [project, collection] if project == "Project" && collection == "Tasks" => task_caps.push(captured),
+                [project, collection] if project == "Project" && collection == "Resources" => resource_caps.push(captured),
+                [project, collection] if project == "Project" && collection == "Assignments" => assignment_caps.push(captured),
+                [project, collection] if project == "Project" && collection == "Calendars" => calendar_caps.push(captured),
+                _ => {}
+            }
+        }
+        kept.project.elements.sort_by_key(|element| element.order);
+        for captured in task_caps {
+            let Some(uid) = xml::direct_text(&captured.xml, "UID")?.and_then(|v| v.parse::<i64>().ok()) else { continue };
+            let Some(row) = rows.iter().position(|r| r.uid == Some(uid)) else { continue };
+            let Some(task) = uid.try_into().ok().and_then(|id: u32| p.tasks.iter().find(|task| task.id.0 == id)).or_else(|| p.tasks.get(row)) else {
+                continue;
+            };
+            let manual = xml::direct_text(&captured.xml, "Manual")?.is_some_and(|value| truthy(&value));
+            let source_start = xml::direct_text(&captured.xml, "Start")?.and_then(|v| date_of(&v));
+            let source_finish = xml::direct_text(&captured.xml, "Finish")?.and_then(|v| date_of(&v));
+            let computed_ok = manual
+                || schedule.is_none_or(|current| {
+                    current.tasks.get(&task.id).is_some_and(|dates| {
+                        source_start.is_none_or(|start| start == dates.start) && source_finish.is_none_or(|finish| finish == dates.finish)
+                    })
+                });
+            let mut object = PreservedObject { elements: Vec::new(), guard: task_guard(p, task) };
+            let imported_baseline = p.baseline.as_ref().and_then(|baseline| baseline.tasks.get(&task.id)).is_some();
+            let baseline_zero = imported_baseline
+                .then(|| {
+                    xml::direct_children(&captured.xml).ok().and_then(|children| {
+                        children.into_iter().find_map(|child| {
+                            (child.name == "Baseline" && xml::direct_text(&child.xml, "Number").ok().flatten().as_deref() == Some("0"))
+                                .then_some(child.xml)
+                        })
+                    })
+                })
+                .flatten();
+            for (order, child) in xml::direct_children(&captured.xml)?.into_iter().enumerate() {
+                let is_baseline_zero =
+                    imported_baseline && child.name == "Baseline" && xml::direct_text(&child.xml, "Number").ok().flatten().as_deref() == Some("0");
+                if !is_baseline_zero && task_field_is_preserved(&child.name, manual, computed_ok) {
+                    push_element(&mut object, child, order);
+                }
+            }
+            object.elements.sort_by_key(|element| element.order);
+            let has_date_pin = kept.schedule_pins.contains_key(&task.id);
+            if !object.elements.is_empty() || manual || baseline_zero.is_some() || has_date_pin {
+                kept.tasks.insert(
+                    task.id,
+                    PreservedTask {
+                        object,
+                        manual,
+                        // Keep the file's computed result too.  A predecessor/resource edit can
+                        // move a successor without changing the successor's own input fields.
+                        source_start,
+                        source_finish,
+                        duration: task.duration,
+                        duration_unit: task.duration_unit,
+                        baseline_zero: baseline_zero.map(Arc::from),
+                        baseline_zero_values: p.baseline.as_ref().and_then(|baseline| baseline.tasks.get(&task.id).copied()),
+                    },
+                );
+            }
+        }
+        for captured in resource_caps {
+            let Some(uid) = xml::direct_text(&captured.xml, "UID")?.and_then(|v| v.parse::<u32>().ok()) else { continue };
+            let id = model::ResourceId(uid);
+            if p.resources.iter().all(|r| r.id != id) {
+                continue;
+            }
+            let Some(resource) = p.resources.iter().find(|r| r.id == id) else { continue };
+            let mut object = PreservedObject { elements: Vec::new(), guard: resource_guard(resource) };
+            for (order, child) in xml::direct_children(&captured.xml)?.into_iter().enumerate() {
+                if resource_field_is_preserved(&child.name) {
+                    push_element(&mut object, child, order);
+                }
+            }
+            object.elements.sort_by_key(|element| element.order);
+            if !object.elements.is_empty() {
+                kept.resources.insert(id, object);
+            }
+        }
+        for (assignment_number, captured) in assignment_caps.into_iter().enumerate() {
+            let Some(task) = xml::direct_text(&captured.xml, "TaskUID")?.and_then(|v| v.parse::<u32>().ok()) else { continue };
+            let Some(resource) = xml::direct_text(&captured.xml, "ResourceUID")?.and_then(|v| v.parse::<u32>().ok()) else { continue };
+            // The task/resource pair is the model identity, while the source assignment UID is
+            // still needed to match every preserved opaque object during export.  Include the
+            // source position so two source objects never overwrite one another.
+            let key = format!("{task}/{resource}/{assignment_number}");
+            let source_uid = xml::direct_text(&captured.xml, "UID")?.and_then(|v| v.parse::<u32>().ok());
+            let generated_uid = assignment_number.checked_add(1).and_then(|n| u32::try_from(n).ok());
+            let Some(assignment) = p.assignments.iter().find(|a| a.task.0 == task && a.resource.0 == resource) else { continue };
+            let mut object = PreservedObject { elements: Vec::new(), guard: vec![assignment_guard(assignment)] };
+            for (order, child) in xml::direct_children(&captured.xml)?.into_iter().enumerate() {
+                if assignment_field_is_preserved(&child.name) && !(child.name == "UID" && source_uid == generated_uid) {
+                    push_element(&mut object, child, order);
+                }
+            }
+            object.elements.sort_by_key(|element| element.order);
+            if !object.elements.is_empty() {
+                kept.assignments.insert(key, object);
+            }
+        }
+        let project_uid = self.fields.calendar_uid;
+        for captured in calendar_caps {
+            let Some(uid) = xml::direct_text(&captured.xml, "UID")?.and_then(|v| v.parse::<i64>().ok()) else { continue };
+            if Some(uid) == project_uid {
+                let mut object = PreservedObject::default();
+                for (order, child) in xml::direct_children(&captured.xml)?.into_iter().enumerate() {
+                    if calendar_field_is_preserved(&child.name) {
+                        push_element(&mut object, child, order);
+                    }
+                }
+                object.elements.sort_by_key(|element| element.order);
+                if !object.is_empty() {
+                    kept.calendars.insert(uid, object);
+                }
+            } else if self.source_resource_calendars.values().any(|source_uid| *source_uid == uid) {
+                let mut object = PreservedObject::default();
+                for (order, child) in xml::direct_children(&captured.xml)?.into_iter().enumerate() {
+                    if calendar_field_is_preserved(&child.name) {
+                        push_element(&mut object, child, order);
+                    }
+                }
+                object.elements.sort_by_key(|element| element.order);
+                if !object.elements.is_empty() {
+                    kept.calendars.insert(uid, object);
+                    kept.resource_calendar_uids.extend(
+                        self.source_resource_calendars.iter().filter_map(|(resource, source_uid)| (*source_uid == uid).then_some((*resource, uid))),
+                    );
+                }
+            } else {
+                kept.calendars.insert(
+                    uid,
+                    PreservedObject {
+                        elements: vec![PreservedElement { name: "Calendar".into(), xml: Arc::from(captured.xml), order: 0 }],
+                        guard: Vec::new(),
+                    },
+                );
+            }
+        }
+        kept.check().map_err(ImportError::Xml)?;
+        p.mspdi = kept;
+        Ok(())
     }
 
     /// The index of the project calendar among the calendars read.
@@ -687,12 +1253,7 @@ impl FileProject {
             return Calendar::default();
         };
         if cal.work_weeks > 0 {
-            lines.push(line(
-                Outcome::NotYetImported,
-                "Work weeks",
-                &plural(cal.work_weeks, "work week"),
-                "work weeks come in a later version; the default week is used all year",
-            ));
+            lines.push(line(Outcome::KeptForExport, "Work weeks", &plural(cal.work_weeks, "work week"), "kept for export, not shown here"));
         }
         let mut c = week(cal, lines);
         // Newer files write each exception twice, as an Exception and as a DayType 0 WeekDay.
@@ -704,8 +1265,8 @@ impl FileProject {
     }
 
     /// A line for each calendar other than the project calendar: a task calendar names the tasks
-    /// on it; a base calendar no task uses is dropped, and so is a resource calendar no resource
-    /// uses. `on` is each task's calendar, by row; `resources` the calendars resources name.
+    /// on it; unused calendars are also retained for export. `on` is each task's calendar, by row;
+    /// `resources` the calendars resources name.
     fn other_calendars(&self, tasks: &[Task], on: &[Option<i64>], resources: &BTreeSet<i64>) -> Vec<ReportLine> {
         let project = self.project_calendar();
         let project_uid = project.and_then(|i| self.calendars.get(i)).and_then(|c| c.uid);
@@ -727,10 +1288,10 @@ impl FileProject {
             let cal = self.calendars.iter().find(|c| c.uid == Some(*uid));
             let name = cal.map_or_else(|| format!("UID {uid}, not in the file"), label);
             task_lines.push(line(
-                Outcome::Dropped,
+                Outcome::KeptForExport,
                 "Task calendar",
                 &format!("{name}: {}", rows_named(tasks, rows)),
-                "ProjectCraft schedules every task on the project calendar; these tasks are scheduled on it",
+                "kept for export, not shown here",
             ));
         }
         let others =
@@ -738,9 +1299,9 @@ impl FileProject {
         let (mut base_lines, mut unused) = (Vec::new(), Vec::new());
         for (_, c) in others {
             if c.base {
-                base_lines.push(line(Outcome::Dropped, "Base calendar", &label(c), "only the project calendar is imported; no task uses this one"));
+                base_lines.push(line(Outcome::KeptForExport, "Base calendar", &label(c), "kept for export, not shown here"));
             } else if !c.uid.is_some_and(|u| resources.contains(&u)) {
-                unused.push(line(Outcome::Dropped, "Resource calendars", &label(c), "no resource uses this calendar"));
+                unused.push(line(Outcome::KeptForExport, "Resource calendars", &label(c), "kept for export, not shown here"));
             }
         }
         let mut out = capped(task_lines, "Task calendar");
@@ -796,12 +1357,7 @@ impl FileProject {
                 }
             }
             if c.work_weeks > 0 {
-                built.lines.push(line(
-                    Outcome::NotYetImported,
-                    "Work weeks",
-                    &plural(c.work_weeks, "work week"),
-                    "work weeks come in a later version; the default week is used all year",
-                ));
+                built.lines.push(line(Outcome::KeptForExport, "Work weeks", &plural(c.work_weeks, "work week"), "kept for export, not shown here"));
             }
             let mut scratch = Calendar::default();
             let each = if c.exceptions.is_empty() { &c.old_exceptions } else { &c.exceptions };
@@ -809,28 +1365,6 @@ impl FileProject {
             let exceptions = scratch.exceptions.keys().map(|d| (*d, scratch.times_on(*d).to_vec())).collect();
             built.calendar = ResourceCalendar { week, exceptions };
             out.insert(uid, built);
-        }
-        out
-    }
-
-    /// The project's custom field definitions, as report lines.
-    fn collections(&self) -> Vec<ReportLine> {
-        let mut out = Vec::new();
-        if self.custom_fields > 0 {
-            out.push(line(
-                Outcome::Dropped,
-                "Custom field definitions",
-                &plural(self.custom_fields, "field"),
-                "ProjectCraft doesn't hold custom fields yet",
-            ));
-        }
-        if self.outline_codes > 0 {
-            out.push(line(
-                Outcome::Dropped,
-                "Outline code definitions",
-                &plural(self.outline_codes, "code"),
-                "ProjectCraft doesn't hold custom outline codes yet",
-            ));
         }
         out
     }
@@ -903,7 +1437,7 @@ fn options(f: &Fields, lines: &mut Vec<ReportLine>) -> Options {
 }
 
 /// `08:00:00` as minutes since midnight; a `ToTime` of midnight is the end of the day.
-fn clock(text: &str, is_end: bool) -> Option<u16> {
+pub(crate) fn clock(text: &str, is_end: bool) -> Option<u16> {
     let mut parts = text.trim().split(':');
     let num = |p: Option<&str>| p.filter(|s| (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse::<u16>().ok());
     let (h, m) = (num(parts.next())?, num(parts.next())?);
@@ -1052,9 +1586,9 @@ fn unit_of(format: Option<i64>) -> (DurationUnit, bool, bool) {
     (unit, elapsed, estimated)
 }
 
-/// The project's tasks, the report lines about them, and by row each one's own calendar and its
+/// The project's tasks, report lines, source custom values, and by row each one's own calendar and
 /// links and dates in the file.
-type Tasks = (Vec<Task>, Vec<ReportLine>, Vec<Option<i64>>, Vec<FileRow>);
+type Tasks = (Vec<Task>, Vec<ReportLine>, Vec<Option<i64>>, Vec<FileRow>, Vec<Vec<FileCustomValue>>, Vec<Option<BaselineTask>>);
 
 /// The file's tasks as the project's, in the file's ID order. An elapsed duration is read as the
 /// same number of working units.
@@ -1096,6 +1630,13 @@ fn tasks(file: Vec<FileTask>, options: &Options, start: Date, digits: u32, calen
     let mut field_notes = Vec::with_capacity(kept.len());
     let mut on = Vec::with_capacity(kept.len());
     let mut rows = Vec::with_capacity(kept.len());
+    let mut custom_values = Vec::with_capacity(kept.len());
+    let mut baseline_values = Vec::with_capacity(kept.len());
+    let (mut custom_overflow_tasks, mut custom_overflow_values) = (0usize, 0usize);
+    // Keep the same legal outline levels that `Outline::of` will use after import. This lets us
+    // discard progress on summaries before the project is handed to the scheduler.
+    let mut legal_levels = Vec::with_capacity(kept.len());
+    let mut previous_level = 0u32;
     for (row, mut t) in kept.into_iter().enumerate() {
         let (unit, elapsed, estimated) = unit_of(t.format);
         let read =
@@ -1130,16 +1671,23 @@ fn tasks(file: Vec<FileTask>, options: &Options, start: Date, digits: u32, calen
             _ => u32::try_from(row).unwrap_or(u32::MAX - 1).saturating_add(1),
         };
         let level = t.level.unwrap_or(1).clamp(1, i64::from(MAX_OUTLINE_LEVEL));
+        previous_level = u32::try_from(level).unwrap_or(1).clamp(1, previous_level.saturating_add(1).min(MAX_OUTLINE_LEVEL));
+        legal_levels.push(previous_level);
         let mut task = Task {
             id: TaskId(id),
             name: std::mem::take(&mut t.name),
-            duration,
+            duration: if t.milestone { 0 } else { duration },
             duration_unit: unit,
             preds: Vec::new(),
             constraint: Constraint::Asap,
             outline_level: u32::try_from(level).unwrap_or(1),
             deadline: None,
             fixed_cost: 0,
+            done: t.percent_complete == 100,
+            percent_complete: t.percent_complete,
+            custom_values: Default::default(),
+            custom_raw_values: Default::default(),
+            accounting: 0,
             task_type: TaskType::FixedUnits,
             effort_driven: false,
             priority: model::DEFAULT_PRIORITY,
@@ -1163,16 +1711,272 @@ fn tasks(file: Vec<FileTask>, options: &Options, start: Date, digits: u32, calen
                 t.note(Note::LevelingDelay);
             }
         }
-        field_notes.push(fields::apply(&t.fields, &mut task, start, digits, calendar));
+        let field_note = fields::apply(&t.fields, &mut task, start, digits, calendar);
+        field_notes.push(field_note);
+        let baseline = t.baseline_zero.as_ref().and_then(|baseline| {
+            if baseline.number != Some(0) {
+                return None;
+            }
+            Some(BaselineTask {
+                start: baseline.start?,
+                finish: baseline.finish?,
+                cost: baseline.cost.as_deref().and_then(|cost| model::parse_money(cost, "", digits).ok()).unwrap_or(0),
+            })
+        });
+        if t.baseline_zero.is_some() && baseline.is_none() {
+            t.note(Note::Baseline);
+        }
+        let imported_duration = task.duration;
         out.push(task);
         notes.push(t.notes);
         on.push(t.calendar);
         t.row.uid = t.uid;
+        t.row.manual = t.notes & Note::Manual.bit() != 0;
+        t.row.milestone = t.milestone;
+        t.row.calendar = t.calendar;
+        t.row.elapsed = elapsed;
+        t.row.constraint_time = fields::has_constraint_time(field_note);
+        t.row.duration = imported_duration;
         rows.push(std::mem::take(&mut t.row));
+        custom_values.push(std::mem::take(&mut t.extended_attributes));
+        baseline_values.push(baseline);
+        if t.custom_values_overflow > 0 {
+            custom_overflow_tasks = custom_overflow_tasks.saturating_add(1);
+            custom_overflow_values = custom_overflow_values.saturating_add(t.custom_values_overflow);
+        }
+    }
+    for row in 0..out.len().saturating_sub(1) {
+        if legal_levels.get(row + 1).is_some_and(|next| legal_levels.get(row).is_some_and(|current| next > current))
+            && let Some(task) = out.get_mut(row)
+        {
+            task.done = false;
+            task.percent_complete = 0;
+        }
     }
     lines.extend(task_lines(&out, &notes));
     lines.extend(fields::lines(&out, &field_notes));
-    Ok((out, lines, on, rows))
+    if custom_overflow_values > 0 {
+        lines.push(line(
+            Outcome::Dropped,
+            "Custom fields",
+            &plural(custom_overflow_tasks, "task"),
+            &format!("{custom_overflow_values} values past the per-task limit were dropped"),
+        ));
+    }
+    Ok((out, lines, on, rows, custom_values, baseline_values))
+}
+
+fn standard_field_name(field_id: &str, kind: CustomFieldType) -> Option<String> {
+    let id = field_id.parse::<i64>().ok()?;
+    let names = match kind {
+        CustomFieldType::Text => &[
+            188743731, 188743734, 188743737, 188743740, 188743743, 188743746, 188743747, 188743748, 188743749, 188743750, 188743997, 188743998,
+            188743999, 188744000, 188744001, 188744002, 188744003, 188744004, 188744005, 188744006, 188744007, 188744008, 188744009, 188744010,
+            188744011, 188744012, 188744013, 188744014, 188744015, 188744016,
+        ][..],
+        CustomFieldType::Number => &[
+            188743767, 188743768, 188743769, 188743770, 188743771, 188743982, 188743983, 188743984, 188743985, 188743986, 188743987, 188743988,
+            188743989, 188743990, 188743991, 188743992, 188743993, 188743994, 188743995, 188743996,
+        ][..],
+        CustomFieldType::Flag => &[
+            188743752, 188743753, 188743754, 188743755, 188743756, 188743757, 188743758, 188743759, 188743760, 188743761, 188743972, 188743973,
+            188743974, 188743975, 188743976, 188743977, 188743978, 188743979, 188743980, 188743981,
+        ][..],
+        CustomFieldType::Date => &[188743945, 188743946, 188743947, 188743948, 188743949, 188743950, 188743951, 188743952, 188743953, 188743954][..],
+        CustomFieldType::Duration => {
+            &[188743783, 188743784, 188743785, 188743955, 188743956, 188743957, 188743958, 188743959, 188743960, 188743961][..]
+        }
+        CustomFieldType::Cost => &[188743786, 188743787, 188743788, 188743938, 188743939, 188743940, 188743941, 188743942, 188743943, 188743944][..],
+        CustomFieldType::Finish => {
+            &[188743733, 188743736, 188743739, 188743742, 188743745, 188743963, 188743965, 188743967, 188743969, 188743971][..]
+        }
+        CustomFieldType::Start => &[188743732, 188743735, 188743738, 188743741, 188743744, 188743962, 188743964, 188743966, 188743968, 188743970][..],
+        CustomFieldType::OutlineCode => {
+            &[188744096, 188744098, 188744100, 188744102, 188744104, 188744106, 188744108, 188744110, 188744112, 188744114][..]
+        }
+    };
+    names.iter().position(|candidate| *candidate == id).map(|i| {
+        let prefix = match kind {
+            CustomFieldType::Cost => "Cost",
+            CustomFieldType::Date => "Date",
+            CustomFieldType::Duration => "Duration",
+            CustomFieldType::Finish => "Finish",
+            CustomFieldType::Flag => "Flag",
+            CustomFieldType::Number => "Number",
+            CustomFieldType::Start => "Start",
+            CustomFieldType::Text => "Text",
+            CustomFieldType::OutlineCode => "Outline Code",
+        };
+        format!("{prefix}{}", i + 1)
+    })
+}
+
+fn custom_field_type(definition: &FileCustomDefinition) -> Option<CustomFieldType> {
+    definition.cf_type.and_then(CustomFieldType::from_cf_type).or_else(|| {
+        let name = definition.field_name.as_deref()?.to_ascii_lowercase().replace(' ', "");
+        [
+            ("outlinecode", CustomFieldType::OutlineCode),
+            ("cost", CustomFieldType::Cost),
+            ("date", CustomFieldType::Date),
+            ("duration", CustomFieldType::Duration),
+            ("finish", CustomFieldType::Finish),
+            ("flag", CustomFieldType::Flag),
+            ("number", CustomFieldType::Number),
+            ("start", CustomFieldType::Start),
+            ("text", CustomFieldType::Text),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| name.starts_with(prefix).then_some(kind))
+    })
+}
+
+fn display_custom_value(value: &FileCustomValue, source: &CustomColumnSource, options: &Options) -> String {
+    let raw = value.value.as_deref().or(value.value_id.as_deref()).or(value.value_guid.as_deref()).unwrap_or_default();
+    if let Some(description) = source
+        .lookup_values
+        .iter()
+        .find(|entry| value.value_id.as_deref() == Some(entry.id.as_str()) || raw == entry.value)
+        .map(|entry| entry.description.clone())
+    {
+        return description;
+    }
+    match source.field_type {
+        CustomFieldType::Date | CustomFieldType::Start | CustomFieldType::Finish => date_of(raw).map_or_else(|| raw.to_owned(), date_display),
+        CustomFieldType::Flag => {
+            if truthy(raw) {
+                "Yes".to_owned()
+            } else {
+                "No".to_owned()
+            }
+        }
+        CustomFieldType::Duration => {
+            let (unit, _, _) = unit_of(value.duration_format.or(source.duration_format));
+            duration_minutes(raw).map_or_else(|| raw.to_owned(), |minutes| model::duration_text(minutes, unit, options))
+        }
+        CustomFieldType::Cost | CustomFieldType::Number => raw.trim().to_owned(),
+        CustomFieldType::Text | CustomFieldType::OutlineCode => raw.to_owned(),
+    }
+}
+
+fn date_display(date: Date) -> String {
+    let (year, month, day) = date.ymd();
+    format!("{day:02}.{month:02}.{year:04}")
+}
+
+/// Adds only definitions with at least one task value, retaining their source and raw cells.
+fn apply_custom_fields(
+    p: &mut Project,
+    definitions: &[FileCustomDefinition],
+    definitions_overflow: usize,
+    values: &[Vec<FileCustomValue>],
+) -> Vec<ReportLine> {
+    let mut lines = Vec::new();
+    let mut definitions = definitions.to_vec();
+    let definition_count = definitions.len();
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(definitions.len());
+    for definition in definitions {
+        if definition.field_id.is_none() || definition.field_id.as_ref().is_some_and(|id| seen.insert(id.clone())) {
+            unique.push(definition);
+        }
+    }
+    let duplicate_definitions = definition_count.saturating_sub(unique.len());
+    definitions = unique;
+    let mut missing_overflow = 0usize;
+    for row in values {
+        for value in row {
+            let Some(field_id) = value.field_id.as_deref() else { continue };
+            if definitions.iter().any(|definition| definition.field_id.as_deref() == Some(field_id)) {
+                continue;
+            }
+            if definitions.len() >= MAX_CUSTOM_DEFINITIONS {
+                missing_overflow = missing_overflow.saturating_add(1);
+            } else if seen.insert(field_id.to_owned()) {
+                definitions.push(FileCustomDefinition { field_id: Some(field_id.to_owned()), ..FileCustomDefinition::default() });
+            }
+        }
+    }
+    if definitions_overflow > 0 {
+        lines.push(line(
+            Outcome::Dropped,
+            "Custom fields",
+            &plural(definitions_overflow, "definition"),
+            &format!("the file defines more than {MAX_CUSTOM_DEFINITIONS}; the rest are not read"),
+        ));
+    }
+    if duplicate_definitions > 0 {
+        lines.push(line(
+            Outcome::Converted,
+            "Custom fields",
+            &plural(duplicate_definitions, "definition"),
+            "repeated FieldID; the first definition is kept",
+        ));
+    }
+    if missing_overflow > 0 {
+        lines.push(line(
+            Outcome::Dropped,
+            "Custom fields",
+            &plural(missing_overflow, "task value"),
+            "more task custom fields than the project allows; the rest are not read",
+        ));
+    }
+    for definition in definitions {
+        let Some(field_id) = definition.field_id.as_deref() else { continue };
+        if !values.iter().any(|row| row.iter().any(|value| value.field_id.as_deref() == Some(field_id) && has_custom_value(value))) {
+            continue;
+        }
+        let kind = custom_field_type(&definition).unwrap_or(CustomFieldType::Text);
+        let field_name =
+            definition.field_name.clone().or_else(|| standard_field_name(field_id, kind)).unwrap_or_else(|| format!("Custom {field_id}"));
+        let name = definition.alias.clone().filter(|alias| !alias.trim().is_empty()).unwrap_or_else(|| field_name.clone());
+        let source = CustomColumnSource {
+            field_id: field_id.to_owned(),
+            field_type: kind,
+            field_name,
+            alias: definition.alias.clone(),
+            lookup_values: definition.lookup_values.clone(),
+            duration_format: definition.duration_format,
+        };
+        let id = match p.add_custom_column(&name) {
+            Ok(id) => id,
+            Err(_) => {
+                lines.push(line(
+                    Outcome::Dropped,
+                    "Custom field",
+                    &name.chars().take(80).collect::<String>(),
+                    &format!("the project allows at most {} custom columns or the name is already used", model::MAX_CUSTOM_COLUMNS),
+                ));
+                continue;
+            }
+        };
+        if let Some(column) = p.custom_columns.iter_mut().find(|column| column.id == id) {
+            column.source = Some(source.clone());
+        }
+        for (row, task_values) in values.iter().enumerate() {
+            let Some(value) = task_values.iter().find(|value| value.field_id.as_deref() == Some(field_id) && has_custom_value(value)) else {
+                continue;
+            };
+            let raw = value.value.as_deref().or(value.value_id.as_deref()).or(value.value_guid.as_deref()).unwrap_or_default();
+            let display = display_custom_value(value, &source, &p.options);
+            if let Some(task) = p.tasks.get_mut(row) {
+                task.custom_values.insert(id, display);
+                task.custom_raw_values.insert(
+                    id,
+                    CustomRawValue {
+                        value: raw.to_owned(),
+                        value_id: value.value_id.clone(),
+                        value_guid: value.value_guid.clone(),
+                        duration_format: value.duration_format,
+                    },
+                );
+            }
+        }
+    }
+    lines
+}
+
+fn has_custom_value(value: &FileCustomValue) -> bool {
+    value.value.as_deref().is_some_and(|text| !text.trim().is_empty()) || value.value_id.is_some() || value.value_guid.is_some()
 }
 
 /// A task's `LevelingDelay`, in tenths of a minute as MSPDI's other spans are (`LinkLag`,

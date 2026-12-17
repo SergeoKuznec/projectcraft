@@ -1,6 +1,6 @@
 //! The app's settings folder and what's kept in it: the recent-files list (`recent-files.txt`, one
-//! path a line), the autosave switch (`autosave.txt`, `off` when turned off) and an untitled
-//! project's recovery copy (`recovery/`).
+//! path a line), the autosave switch (`autosave.txt`, `off` when turned off), the language
+//! preference (`language.txt`) and an untitled project's recovery copy (`recovery/`).
 
 use std::path::PathBuf;
 
@@ -55,6 +55,40 @@ pub fn save_recent(list: &[PathBuf]) {
 
 fn autosave_file() -> Option<PathBuf> {
     settings_dir().map(|d| d.join("autosave.txt"))
+}
+
+fn language_file() -> Option<PathBuf> {
+    settings_dir().map(|d| d.join("language.txt"))
+}
+
+/// Russian is the desktop default. A missing, damaged or unknown setting is harmless; UI tests
+/// stay English because they do not call this shell-owned loader.
+pub fn load_language() -> projectcraft_ui_egui::i18n::Lang {
+    let mut bytes = Vec::new();
+    if let Some(Ok(f)) = language_file().map(std::fs::File::open) {
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, 32), &mut bytes);
+    }
+    match String::from_utf8_lossy(&bytes).trim().to_ascii_uppercase().as_str() {
+        "LV" => projectcraft_ui_egui::i18n::Lang::Latvian,
+        "EN" => projectcraft_ui_egui::i18n::Lang::English,
+        "RU" | "" => projectcraft_ui_egui::i18n::Lang::Russian,
+        _ => projectcraft_ui_egui::i18n::Lang::Russian,
+    }
+}
+
+/// A language preference is non-critical: a write failure never prevents the project from
+/// opening or being saved.
+pub fn save_language(lang: projectcraft_ui_egui::i18n::Lang) {
+    let Some(file) = language_file() else {
+        return;
+    };
+    let result = file
+        .parent()
+        .map_or(Ok(()), projectcraft_engine::create_private_dir_all)
+        .and_then(|()| projectcraft_engine::write_private(&file, format!("{}\n", lang.code()).as_bytes()));
+    if let Err(e) = result {
+        eprintln!("couldn't save the language setting to {}: {e}", file.display());
+    }
 }
 
 /// The folder for an untitled project's recovery copy.

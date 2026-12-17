@@ -3,7 +3,10 @@
 //! The file is the project's fields plus `format_version`, a whole number that goes up only
 //! when old readers can't read new files. A newer version is refused; an older one is migrated
 //! on load ([`migrate`]). M0 files have no `format_version` and count as version 0. Version 2
-//! counts durations and lags in working minutes; version 1 counted whole working days.
+//! counts durations and lags in working minutes; version 1 counted whole working days. Version 3
+//! preserves progress, custom columns and custom values; version 4 preserves imported MSPDI
+//! custom-field definitions and raw task values. Version 5 also keeps bounded MSPDI XML that the
+//! interchange layer does not interpret yet.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -18,14 +21,20 @@ use crate::{CmdError, Session};
 /// The extension of a ProjectCraft project file.
 pub(crate) const EXTENSION: &str = "projectcraft";
 /// The version this build writes and the newest it reads.
-pub const FORMAT_VERSION: u64 = 2;
+pub const FORMAT_VERSION: u64 = 5;
 /// Largest file read, so a hostile file can't exhaust memory. ponytail: about 1,000 bytes a task at `MAX_TASKS`.
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 impl Session {
     /// The project as `.projectcraft` JSON, with its `format_version`.
     pub fn save_json(&self) -> Result<String, CmdError> {
-        let mut v = serde_json::to_value(&self.project).map_err(|e| CmdError::Io(e.to_string()))?;
+        Self::save_project_json(&self.project)
+    }
+
+    /// Serializes a project without constructing a session around it. The UI uses this from its
+    /// autosave worker so JSON encoding never runs on the egui thread.
+    pub fn save_project_json(project: &Project) -> Result<String, CmdError> {
+        let mut v = serde_json::to_value(project).map_err(|e| CmdError::Io(e.to_string()))?;
         if let Value::Object(m) = &mut v {
             m.insert("format_version".into(), FORMAT_VERSION.into());
         }
@@ -68,13 +77,19 @@ impl Session {
     /// either. The previous save is kept as `<path>.bak`.
     pub fn save_to(&self, path: &Path) -> Result<(), CmdError> {
         let text = self.save_json()?;
-        replace_file(path, true, |f| f.write_all(text.as_bytes())).map_err(|e| CmdError::Io(format!("{}: {e}", path.display())))
+        Self::write_serialized(path, &text, true)
     }
 
     /// Saves a copy atomically, as [`Session::save_to`] but without a `.bak` (for the recovery copy).
     pub fn save_copy_to(&self, path: &Path) -> Result<(), CmdError> {
         let text = self.save_json()?;
-        replace_file(path, false, |f| f.write_all(text.as_bytes())).map_err(|e| CmdError::Io(format!("{}: {e}", path.display())))
+        Self::write_serialized(path, &text, false)
+    }
+
+    /// Writes already serialized project JSON atomically. Serialization can therefore be done by
+    /// a worker while the caller only performs the short file replacement on its thread.
+    pub fn write_serialized(path: &Path, text: &str, keep_backup: bool) -> Result<(), CmdError> {
+        replace_file(path, keep_backup, |f| f.write_all(text.as_bytes())).map_err(|e| CmdError::Io(format!("{}: {e}", path.display())))
     }
 }
 
@@ -136,6 +151,8 @@ pub(crate) fn validate(p: &mut Project) -> Result<(), CmdError> {
     }
     p.options.check().map_err(|e| bad(format!("project options: {e}")))?;
     p.currency.check().map_err(|e| bad(format!("currency: {e}")))?;
+    p.check_custom_columns().map_err(|e| bad(e.to_string()))?;
+    p.mspdi.check().map_err(bad)?;
     if p.calendar.exceptions.len() > model::MAX_EXCEPTIONS {
         return Err(bad(format!("more than {} calendar exceptions", model::MAX_EXCEPTIONS)));
     }
@@ -146,8 +163,27 @@ pub(crate) fn validate(p: &mut Project) -> Result<(), CmdError> {
         }
         model::check_minutes(t.duration).map_err(|e| bad(format!("task {}: {e}", t.id)))?;
         model::check_money(t.fixed_cost).map_err(|e| bad(format!("task {}: fixed cost: {e}", t.id)))?;
+        model::check_money(t.accounting).map_err(|e| bad(format!("task {}: accounting: {e}", t.id)))?;
+        model::check_percent_complete(i64::from(t.percent_complete)).map_err(|e| bad(e.to_string()))?;
+        if t.done != (t.percent_complete == 100) {
+            return Err(bad(format!("task {}: done must match percent complete", t.id)));
+        }
         model::check_priority(i64::from(t.priority)).map_err(|e| bad(format!("task {}: {e}", t.id)))?;
         model::check_minutes(t.leveling_delay).map_err(|e| bad(format!("task {}: leveling delay: {e}", t.id)))?;
+    }
+    if let Some(baseline) = p.baseline.as_mut() {
+        // A prior version could save a baseline row after its task had disappeared.  Remove
+        // those rows before validating values, so even a malformed dangling row cannot prevent
+        // the otherwise recoverable project from opening.
+        baseline.tasks.retain(|id, _| ids.contains(id));
+        for (id, value) in &baseline.tasks {
+            if let Err(error) = model::check_money(value.cost) {
+                return Err(bad(format!("baseline task {id}: cost: {error}")));
+            }
+        }
+        if baseline.tasks.is_empty() {
+            p.baseline = None;
+        }
     }
     for t in &p.tasks {
         for l in &t.preds {
@@ -405,6 +441,11 @@ mod tests {
                 outline_level: 1,
                 deadline: None,
                 fixed_cost: 0,
+                done: false,
+                percent_complete: 0,
+                custom_values: Default::default(),
+                custom_raw_values: Default::default(),
+                accounting: 0,
                 task_type: model::TaskType::FixedUnits,
                 effort_driven: false,
                 priority: 500,
@@ -421,6 +462,11 @@ mod tests {
                 outline_level: 2,
                 deadline: None,
                 fixed_cost: 123_456,
+                done: false,
+                percent_complete: 0,
+                custom_values: Default::default(),
+                custom_raw_values: Default::default(),
+                accounting: 0,
                 task_type: model::TaskType::FixedWork,
                 effort_driven: true,
                 priority: 750,
@@ -436,6 +482,11 @@ mod tests {
                 outline_level: 1,
                 deadline: Date::from_ymd(2026, 3, 20),
                 fixed_cost: 0,
+                done: false,
+                percent_complete: 0,
+                custom_values: Default::default(),
+                custom_raw_values: Default::default(),
+                accounting: 0,
                 task_type: model::TaskType::FixedDuration,
                 effort_driven: true,
                 priority: 500,
@@ -541,6 +592,12 @@ mod tests {
     }
 
     #[test]
+    fn a_version_2_file_still_opens() {
+        let old = json!({"name": "Version two", "start": "2026-01-05", "tasks": [], "next_id": 1, "format_version": 2});
+        assert_eq!(Session::load_json(&old.to_string()).unwrap().project.name, "Version two");
+    }
+
+    #[test]
     fn an_m0_file_loads_through_migration() {
         // As M0 wrote it: no format_version.
         let m0 = r#"{"name":"Old","start":"2026-01-05","calendar":{"working":[true,true,true,true,true,false,false],"holidays":[]},
@@ -554,7 +611,7 @@ mod tests {
     }
 
     /// A version-1 file counted whole working days. It opens with the same dates, its durations
-    /// and lags in working minutes at its own hours per day, and saves as version 2 that reads
+    /// and lags in working minutes at its own hours per day, and saves as the current version that reads
     /// back the same.
     #[test]
     fn a_version_1_file_migrates_to_minutes_with_the_same_dates() {
@@ -581,7 +638,7 @@ mod tests {
                 assert_eq!(shown(3), (d("2026-01-09"), d("2026-01-09")));
             }
             let text = s.save_json().unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["format_version"], json!(2));
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["format_version"], json!(FORMAT_VERSION));
             let again = Session::load_json(&text).unwrap();
             assert_eq!(again.project, s.project, "version 2 is not migrated again");
             assert_eq!(again.schedule.as_ref().unwrap(), sch);
@@ -594,7 +651,8 @@ mod tests {
         assert_eq!(Session::load_json(&big.to_string()).unwrap().project.tasks[0].duration, model::MAX_DAYS * 480);
         big["tasks"][1]["preds"][0]["lag"] = json!(i64::MIN);
         assert!(Session::load_json(&big.to_string()).is_err());
-        // A version-2 file's values are minutes already.
+        // A version-2 file's values are minutes already and remains readable after the format
+        // version was raised for progress and custom fields.
         let v2 = json!({"name": "New", "start": "2026-01-05", "format_version": 2, "tasks": [{"id": 1, "name": "A", "duration": 240}], "next_id": 2});
         let s = Session::load_json(&v2.to_string()).unwrap();
         assert_eq!(s.project.tasks[0].duration, 240);

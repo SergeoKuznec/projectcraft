@@ -9,6 +9,10 @@
 //! dialog it calls [`App::file_unavailable`] and the built-in browser takes over.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
 
 use projectcraft_engine::Session;
 use projectcraft_engine::interchange::Format;
@@ -20,11 +24,15 @@ pub const MAX_RECENT: usize = 10;
 /// The extension of a ProjectCraft project.
 pub const EXTENSION: &str = "projectcraft";
 /// The extensions of Microsoft Project XML and CSV, which Open imports.
-pub const IMPORT_EXTENSIONS: &[&str] = &["xml", "csv"];
+pub const IMPORT_EXTENSIONS: &[&str] = &["xml", "csv", "mpp", "mpt"];
 
 /// Whether Open imports `path` (Microsoft Project XML or CSV) rather than opening it as a project.
 pub fn is_import(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMPORT_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+fn is_mpp(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"))
 }
 
 /// A native dialog the UI wants shown.
@@ -43,6 +51,12 @@ pub(crate) enum Then {
     Close,
     /// Open this file, or ask which with the Open dialog.
     Open(Option<PathBuf>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ImportJob {
+    path: PathBuf,
+    result: Receiver<Result<Session, String>>,
 }
 
 /// `path` moved to the front of `list`, without duplicates, at most [`MAX_RECENT`] long.
@@ -103,8 +117,11 @@ impl App {
     /// The answer to a [`FileRequest`]: the chosen path, or `None` when cancelled (or no dialog
     /// could be shown).
     pub fn file_picked(&mut self, request: FileRequest, path: Option<PathBuf>) {
+        if self.import_running() {
+            return;
+        }
         match (request, path) {
-            (FileRequest::Open, Some(p)) => self.open_path(&p),
+            (FileRequest::Open, Some(p)) => self.request(Then::Open(Some(p))),
             (FileRequest::SaveAs, Some(p)) if is_import(&p) => {
                 // Never write a project over (or as) Microsoft Project XML or CSV.
                 self.after_save = None;
@@ -135,6 +152,98 @@ impl App {
         format!("{stem}.{}", format.extension())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_running(&self) -> bool {
+        self.import_job.is_some()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn import_running(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_import(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.import_job.as_ref() else { return };
+        let result = match job.result.try_recv() {
+            Ok(result) => Some((job.path.clone(), result)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some((job.path.clone(), Err("the import worker stopped unexpectedly".into()))),
+        };
+        match result {
+            Some((path, result)) => {
+                self.import_job = None;
+                self.finish_import(&path, result);
+            }
+            None => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn poll_import(&mut self, _: &egui::Context) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_mpp_import(&mut self, path: &Path) {
+        let (tx, rx) = channel();
+        let worker_path = path.to_path_buf();
+        let spawned = thread::Builder::new().name("projectcraft mpp import".into()).spawn(move || {
+            let result = Session::import_file(&worker_path, None).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+        match spawned {
+            Ok(_) => {
+                self.import_job = Some(ImportJob { path: path.to_path_buf(), result: rx });
+                self.status = tl!("Reading the file…").to_owned();
+            }
+            Err(e) => {
+                self.status = i18n::fmt(tl!("Couldn't import: {error}"), &[("error", &e.to_string())]);
+            }
+        }
+    }
+
+    fn finish_import(&mut self, path: &Path, result: Result<Session, String>) {
+        match result {
+            Ok(mut session) => {
+                // Microsoft Project writes US dollars unless told otherwise; the owner counts in
+                // euros. Amounts are not converted, and any other currency is kept. Not an edit:
+                // there is nothing to undo.
+                if session.project.currency.code == "USD"
+                    && let Ok(euro) = projectcraft_engine::model::Currency::new("EUR", None, None)
+                {
+                    session.project.currency = euro;
+                }
+                self.drop_recovery();
+                self.saved = session.project.clone();
+                self.import_report = session.import_report().cloned().map(|r| (crate::import_report::file_name(path), r));
+                self.session = session;
+                self.path = None;
+                self.unsaved_import = true;
+                self.editing = None;
+                self.plan = crate::plan::State::default();
+                self.sheet_y = 0.0;
+                self.sheet_shown = None;
+                self.table_w = None;
+                self.sel = Selection::default();
+                self.resources = crate::resource_sheet::ResourceSheet::default();
+                self.status = i18n::fmt(
+                    tl!("Imported {path} as a new project; Save keeps it as a ProjectCraft project"),
+                    &[("path", &path.display().to_string())],
+                );
+                push_recent(&mut self.recent, path);
+                self.recent_changed = true;
+            }
+            Err(e) => {
+                self.status = i18n::fmt(tl!("Couldn't import: {error}"), &[("error", &e)]);
+                if !path.exists() && self.recent.iter().any(|p| p == path) {
+                    self.recent.retain(|p| p != path);
+                    self.recent_changed = true;
+                }
+            }
+        }
+    }
+
     /// Writes a copy of the project to `path` in `format` through `file.export`: a name without
     /// an extension gets the format's. The project, its file and its undo history are unchanged;
     /// the project's own file is never written.
@@ -147,6 +256,19 @@ impl App {
         let shown = path.display().to_string();
         if self.run("file.export", serde_json::json!({"format": format.code(), "path": shown})) {
             self.status = i18n::fmt(tl!("Exported a copy as {format}: {path}"), &[("format", format.name()), ("path", &shown)]);
+            let omissions = projectcraft_engine::interchange::export_omissions(format, &self.session.project);
+            if omissions.iter().any(|o| matches!(o, projectcraft_engine::interchange::ExportOmission::CustomFieldSlots)) {
+                self.status.push_str(tl!(". Some custom columns were not written: all Text1–Text30 fields are already in use"));
+            }
+            if omissions.iter().any(|o| matches!(o, projectcraft_engine::interchange::ExportOmission::CustomValueConversion)) {
+                self.status.push_str(tl!(". Some edited custom values could not be converted; their original MSPDI values were kept"));
+            }
+            if omissions.iter().any(|o| matches!(o, projectcraft_engine::interchange::ExportOmission::PercentComplete)) {
+                self.status.push_str(tl!(". Percent complete is not in the CSV copy"));
+            }
+            if omissions.iter().any(|o| matches!(o, projectcraft_engine::interchange::ExportOmission::Accounting)) {
+                self.status.push_str(tl!(". Accounting is not in the copy: only a ProjectCraft project keeps it"));
+            }
         } else {
             self.status = i18n::fmt(tl!("Couldn't export: {error}"), &[("error", &self.status)]);
         }
@@ -156,8 +278,24 @@ impl App {
     /// XML or CSV ([`App::import_path`]). A file that can't be read, or that a newer ProjectCraft wrote,
     /// leaves the current project as it was and says why.
     pub fn open_path(&mut self, path: &Path) {
+        if self.import_running() {
+            return;
+        }
         if is_import(path) {
             self.import_path(path);
+            return;
+        }
+        if self.is_dirty() {
+            self.prompt = Some(Then::Open(Some(path.to_path_buf())));
+            return;
+        }
+        self.open_path_unchecked(path);
+    }
+
+    /// Performs an open after the unsaved-changes decision has already been made.
+    fn open_path_unchecked(&mut self, path: &Path) {
+        if is_import(path) {
+            self.import_path_unchecked(path);
             return;
         }
         match Session::open(path) {
@@ -168,6 +306,10 @@ impl App {
                 self.session = session;
                 self.path = Some(path.to_path_buf());
                 self.editing = None;
+                self.plan = crate::plan::State::default();
+                self.sheet_y = 0.0;
+                self.sheet_shown = None;
+                self.table_w = None;
                 self.sel = Selection::default();
                 self.resources = crate::resource_sheet::ResourceSheet::default();
                 self.unsaved_import = false;
@@ -196,32 +338,23 @@ impl App {
     /// written: Save asks for a `.projectcraft` name. One that can't be imported leaves the current
     /// project as it was and says why.
     pub fn import_path(&mut self, path: &Path) {
-        match Session::import_file(path, None) {
-            Ok(session) => {
-                self.drop_recovery();
-                self.saved = session.project.clone();
-                self.import_report = session.import_report().cloned().map(|r| (crate::import_report::file_name(path), r));
-                self.session = session;
-                self.path = None;
-                self.unsaved_import = true;
-                self.editing = None;
-                self.sel = Selection::default();
-                self.resources = crate::resource_sheet::ResourceSheet::default();
-                self.status = i18n::fmt(
-                    tl!("Imported {path} as a new project; Save keeps it as a ProjectCraft project"),
-                    &[("path", &path.display().to_string())],
-                );
-                push_recent(&mut self.recent, path);
-                self.recent_changed = true;
-            }
-            Err(e) => {
-                self.status = i18n::fmt(tl!("Couldn't import: {error}"), &[("error", &e.to_string())]);
-                if !path.exists() && self.recent.iter().any(|p| p == path) {
-                    self.recent.retain(|p| p != path);
-                    self.recent_changed = true;
-                }
-            }
+        if self.import_running() {
+            return;
         }
+        if self.is_dirty() {
+            self.prompt = Some(Then::Open(Some(path.to_path_buf())));
+            return;
+        }
+        self.import_path_unchecked(path);
+    }
+
+    fn import_path_unchecked(&mut self, path: &Path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_mpp(path) {
+            self.start_mpp_import(path);
+            return;
+        }
+        self.finish_import(path, Session::import_file(path, None).map_err(|e| e.to_string()));
     }
 
     /// Writes the project to `path` (atomically) and marks it clean. Undo history is kept: saving,
@@ -282,7 +415,7 @@ impl App {
     fn proceed(&mut self, then: Then) {
         match then {
             Then::Close => self.closing = true,
-            Then::Open(Some(p)) => self.open_path(&p),
+            Then::Open(Some(p)) => self.open_path_unchecked(&p),
             Then::Open(None) => self.file_request = Some(FileRequest::Open),
         }
     }
@@ -405,7 +538,7 @@ impl App {
 
     /// Ctrl+O, Ctrl+S, Ctrl+Shift+S (Cmd on macOS). Ignored while the prompt is open.
     pub(crate) fn file_keys(&mut self, ctx: &egui::Context) {
-        if self.prompt.is_some() || self.recovery_offered() || self.browser.is_some() || self.import_report.is_some() {
+        if self.import_running() || self.prompt.is_some() || self.recovery_offered() || self.browser.is_some() || self.import_report.is_some() {
             return;
         }
         // Save As first: Ctrl+S would match Ctrl+Shift+S too.
@@ -460,6 +593,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("projectcraft-ui-files-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_imported_file_in_dollars_is_shown_in_euros_and_others_are_kept() {
+        let dir = tmp("euros");
+        for (code, shown) in [("USD", "EUR"), ("GBP", "GBP")] {
+            let file = dir.join(format!("{code}.xml"));
+            let xml = format!(
+                r#"<?xml version="1.0"?><Project xmlns="http://schemas.microsoft.com/project"><CurrencyCode>{code}</CurrencyCode><Tasks><Task><UID>1</UID><ID>1</ID><Name>One</Name><OutlineLevel>1</OutlineLevel><Duration>PT8H</Duration></Task></Tasks></Project>"#
+            );
+            std::fs::write(&file, xml).unwrap();
+            let mut a = app();
+            a.import_path(&file);
+            assert_eq!(a.session.project.currency.code, shown);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// File › Export › Microsoft Project XML… asks for a name, then writes a copy: the project,
@@ -659,6 +808,9 @@ mod tests {
         a.run("task.add", json!({"name": "Keep"}));
         for (p, says) in [(&newer, "newer ProjectCraft"), (&junk, "not a ProjectCraft project"), (&missing, "Couldn't open")] {
             a.open_path(p);
+            if let Some(then) = a.prompt.take() {
+                a.proceed(then);
+            }
             assert!(a.status.contains(says), "{}: {}", p.display(), a.status);
             assert_eq!(a.session.project.tasks.len(), 1);
         }

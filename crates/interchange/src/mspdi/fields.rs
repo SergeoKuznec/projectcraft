@@ -85,6 +85,10 @@ enum Note {
     FixedCostAccrual,
 }
 
+pub(super) fn has_constraint_time(notes: u32) -> bool {
+    notes & Note::ConstraintTime.bit() != 0
+}
+
 impl Note {
     const ALL: [Note; 12] = [
         Note::UnknownConstraint,
@@ -125,20 +129,14 @@ impl Note {
             Note::FarDeadline => (Converted, "Deadline", "more than 100,000 days from the project start; moved to 100,000 days from it"),
             Note::UnknownTaskType => (Converted, "Task type", "the task type code isn't one of Project's (0 to 2); Fixed Units used"),
             Note::FixedWorkEffortDriven => (Converted, "Effort-driven", "a Fixed Work task is always effort-driven; made effort-driven"),
-            Note::Split => {
-                (Dropped, "Split (Stop, Resume)", "work stops on one date and resumes on a later one; ProjectCraft schedules each task in one piece")
-            }
+            Note::Split => (KeptForExport, "Split (Stop, Resume)", "kept for export, not shown here"),
             Note::FixedCost => {
                 (Converted, "Fixed cost", "negative, unreadable or larger than ProjectCraft holds; 0 or the largest amount (ten billion) used")
             }
             Note::FixedCostRounded => {
                 (Converted, "Amounts finer than the currency", "rounded half to even to the currency's smallest unit (the penny for pounds)")
             }
-            Note::FixedCostAccrual => (
-                Dropped,
-                "Fixed cost accrual",
-                "accrued at the start or end; ProjectCraft holds when costs accrue for tracking, which comes later, and keeps the fixed cost",
-            ),
+            Note::FixedCostAccrual => (KeptForExport, "Fixed cost accrual", "kept for export, not shown here"),
         }
     }
 }

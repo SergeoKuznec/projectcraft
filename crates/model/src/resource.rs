@@ -548,6 +548,11 @@ impl Project {
             self.resource(*id)?;
         }
         let gone: BTreeSet<ResourceId> = ids.iter().copied().collect();
+        self.mspdi.resources.retain(|id, _| !gone.contains(id));
+        self.mspdi.assignments.retain(|key, _| {
+            let Some((_, resource)) = key.split_once('/') else { return true };
+            resource.parse::<u32>().map_or(true, |id| !gone.contains(&ResourceId(id)))
+        });
         self.resources.retain(|r| !gone.contains(&r.id));
         // Each task's duration is then its longest work assignment left.
         let tasks: BTreeSet<TaskId> = self.assignments.iter().filter(|a| gone.contains(&a.resource)).map(|a| a.task).collect();

@@ -1,0 +1,50 @@
+# Builds the Windows program when a release is published and attaches it to that release.
+name: release-windows
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the Windows build to
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (no releases; pinned by hash) # zizmor: ignore[ref-version-mismatch]
+        with:
+          toolchain: stable
+      - name: Build
+        run: cargo build --release --locked -p projectcraft
+      - name: MPXJ converter (reads .mpp files)
+        shell: bash
+        run: |
+          mkdir -p dist/ProjectCraft/mpxj
+          mvn -q -f packaging/mpxj/pom.xml dependency:copy-dependencies -DoutputDirectory="$PWD/dist/ProjectCraft/mpxj/lib"
+          javac -cp "dist/ProjectCraft/mpxj/lib/*" -d dist/ProjectCraft/mpxj packaging/mpxj/Convert.java
+          cp packaging/mpxj/Convert.java dist/ProjectCraft/mpxj/
+      - name: Package
+        shell: bash
+        run: |
+          cp target/release/projectcraft.exe dist/ProjectCraft/
+          cp packaging/README-windows.txt dist/ProjectCraft/README.txt
+          cp LICENSE-MIT LICENSE-APACHE NOTICE dist/ProjectCraft/
+          cd dist && 7z a "ProjectCraft-windows-${TAG}.zip" ProjectCraft
+      - name: Attach to the release
+        shell: bash
+        run: gh release upload "$TAG" "dist/ProjectCraft-windows-${TAG}.zip" --clobber --repo "$GITHUB_REPOSITORY"

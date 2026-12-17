@@ -147,11 +147,10 @@ fn a_resource_calendar_with_a_part_time_week_and_leave_is_imported() {
 fn dropped_rate_tables_flattened_contours_and_rounding_are_report_lines() {
     let i = mspdi(PATIO);
     let b = find(&i, "Cost rate table B");
-    assert_eq!((b.outcome, b.place.as_str()), (Outcome::Dropped, "Ann Lee"));
+    assert_eq!((b.outcome, b.place.as_str()), (Outcome::KeptForExport, "Ann Lee"));
     assert!(lines(&i, "Cost rate table C").is_empty(), "a table of nothing but zeros is no loss");
     let bell = find(&i, "Work contour: Bell");
-    assert_eq!((bell.outcome, bell.place.as_str()), (Outcome::Converted, "Ann Lee on ID 1 Dig the footings"));
-    assert!(bell.why.contains("flat"), "{}", bell.why);
+    assert_eq!((bell.outcome, bell.place.as_str()), (Outcome::KeptForExport, "Ann Lee on ID 1 Dig the footings"));
     let rounded = find(&i, "Amounts finer than the currency");
     assert_eq!((rounded.outcome, rounded.place.as_str()), (Outcome::Converted, "Ann Lee"));
     assert!(i.report.lines.iter().all(|l| l.outcome != Outcome::NotYetImported), "{:#?}", i.report.lines);
@@ -172,12 +171,12 @@ fn every_contour_but_flat_and_every_table_but_a_has_its_own_line() {
     let assignments: String = (0..=8).map(|c| assignment(c + 1, 1, &format!("<WorkContour>{c}</WorkContour>"))).collect();
     let i = mspdi(&plan("", &tasks, &resources, &assignments));
     for name in ["Back Loaded", "Front Loaded", "Double Peak", "Early Peak", "Late Peak", "Bell", "Turtle", "Contoured"] {
-        assert_eq!(find(&i, &format!("Work contour: {name}")).outcome, Outcome::Converted, "{name}");
+        assert_eq!(find(&i, &format!("Work contour: {name}")).outcome, Outcome::KeptForExport, "{name}");
     }
     assert!(lines(&i, "Work contour: Flat").is_empty());
     for (table, place) in [("B", "Ann"), ("C", "Ann"), ("D", "Ann, Bob"), ("E", "Ann")] {
         let l = find(&i, &format!("Cost rate table {table}"));
-        assert_eq!((l.outcome, l.place.as_str()), (Outcome::Dropped, place), "{table}");
+        assert_eq!((l.outcome, l.place.as_str()), (Outcome::KeptForExport, place), "{table}");
     }
     assert!(lines(&i, "Cost rate table A").is_empty());
 }
@@ -245,7 +244,7 @@ fn a_resource_left_on_another_base_calendar_or_one_not_in_the_file_is_reported()
     let missing = find(&i, "Resource calendar");
     assert_eq!((missing.outcome, missing.place.as_str()), (Outcome::Converted, "Dev"));
     let unused = find(&i, "Resource calendars");
-    assert_eq!((unused.outcome, unused.place.as_str()), (Outcome::Dropped, "Nobody (UID 9)"));
+    assert_eq!((unused.outcome, unused.place.as_str()), (Outcome::KeptForExport, "Nobody (UID 9)"));
 }
 
 #[test]

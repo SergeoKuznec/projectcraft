@@ -1,6 +1,6 @@
 //! MSPDI task fields: constraints, deadlines, task types and effort-driven imported then
-//! scheduled; manual tasks made auto-scheduled; tracking and other fields ProjectCraft doesn't
-//! hold dropped with a report line each. Hand-written files built from Microsoft's published
+//! scheduled; manual tasks retained for export; tracking and other fields ProjectCraft doesn't
+//! hold retained for export with a report line each. Hand-written files built from Microsoft's published
 //! schema docs (<https://learn.microsoft.com/office-project/xml-data-interchange/task-element>).
 //! The plans are invented.
 
@@ -269,11 +269,12 @@ fn a_manual_task_becomes_auto_scheduled_reported() {
         (2, "Fit the gate", 16, "<Manual>1</Manual><Start>2026-03-20T08:00:00</Start><Finish>2026-03-23T17:00:00</Finish>"),
     ]));
     let l = find(&i, "Manually scheduled");
-    assert_eq!((l.outcome, l.place.as_str()), (Outcome::Converted, "ID 2 Fit the gate"));
-    assert!(l.why.contains("auto-scheduled"), "{}", l.why);
-    // Its dates come from the scheduler, not the file's manual ones.
+    assert_eq!((l.outcome, l.place.as_str()), (Outcome::KeptForExport, "ID 2 Fit the gate"));
+    assert_eq!(l.why, "kept for export, not shown here");
+    // Its file dates are preserved through a constraint, then computed by the scheduler.
     let s = model::schedule(&i.project).unwrap();
-    assert_eq!((s.tasks[&TaskId(2)].start, s.tasks[&TaskId(2)].finish), (d(2026, 3, 2), d(2026, 3, 3)));
+    assert_eq!((s.tasks[&TaskId(2)].start, s.tasks[&TaskId(2)].finish), (d(2026, 3, 20), d(2026, 3, 23)));
+    assert!(lines(&i, "Start and finish").is_empty());
 }
 
 /// The one line `inside` a task makes, and that the task is still imported.
@@ -282,14 +283,25 @@ fn dropped(inside: &str, feature: &str) -> ReportLine {
     assert_eq!(i.project.tasks.len(), 2);
     assert_eq!(others(&i).len(), 1, "{:#?}", others(&i));
     let l = find(&i, feature).clone();
-    assert_eq!((l.outcome, l.place.as_str()), (Outcome::Dropped, "ID 2 Fit the gate"), "{feature}");
+    assert_eq!((l.outcome, l.place.as_str()), (Outcome::KeptForExport, "ID 2 Fit the gate"), "{feature}");
     assert!(!l.why.is_empty());
     l
 }
 
 #[test]
-fn baselines_are_dropped_reported() {
-    dropped("<Baseline><Number>0</Number><Start>2026-03-02T08:00:00</Start><Duration>PT16H0M0S</Duration></Baseline>", "Baselines");
+fn baseline_zero_is_imported_without_a_drop_line() {
+    let i = mspdi(&plan(&[
+        (1, "Lay the patio", 16, ""),
+        (
+            2,
+            "Fit the gate",
+            16,
+            "<Baseline><Number>0</Number><Start>2026-03-02T08:00:00</Start><Finish>2026-03-03T17:00:00</Finish><Cost>125.50</Cost></Baseline>",
+        ),
+    ]));
+    let baseline = i.project.baseline.as_ref().and_then(|baseline| baseline.tasks.get(&TaskId(2))).copied();
+    assert_eq!(baseline, Some(model::BaselineTask { start: d(2026, 3, 2), finish: d(2026, 3, 3), cost: 12_550 }));
+    assert!(lines(&i, "Baselines").is_empty(), "baseline 0 is now a supported import");
 }
 
 #[test]
@@ -301,7 +313,7 @@ fn actuals_are_dropped_reported() {
         "<ActualWork>PT8H0M0S</ActualWork>",
         "<ActualCost>12500</ActualCost>",
     ] {
-        dropped(actual, "Progress (actuals, % complete)");
+        dropped(actual, "Progress (actuals, work and physical % complete)");
     }
     // Zero actuals, as Project writes for a task not started, aren't progress.
     let i = mspdi(&plan(&[(
@@ -314,13 +326,43 @@ fn actuals_are_dropped_reported() {
 }
 
 #[test]
-fn percent_complete_is_dropped_reported() {
-    for pc in [
-        "<PercentComplete>50</PercentComplete>",
-        "<PercentWorkComplete>25</PercentWorkComplete>",
-        "<PhysicalPercentComplete>10</PhysicalPercentComplete>",
-    ] {
-        dropped(pc, "Progress (actuals, % complete)");
+fn duration_percent_complete_is_kept_and_other_progress_is_reported() {
+    let imported = mspdi(&plan(&[(1, "Fit the gate", 16, "<PercentComplete>50</PercentComplete>")]));
+    assert_eq!(imported.project.tasks[0].percent_complete, 50);
+    assert!(!imported.project.tasks[0].done);
+    assert!(others(&imported).is_empty());
+    for pc in ["<PercentWorkComplete>25</PercentWorkComplete>", "<PhysicalPercentComplete>10</PhysicalPercentComplete>"] {
+        dropped(pc, "Progress (actuals, work and physical % complete)");
+    }
+}
+
+#[test]
+fn summary_percent_complete_is_not_kept() {
+    let xml = r#"<Project xmlns="http://schemas.microsoft.com/project"><StartDate>2026-03-02T08:00:00</StartDate><Tasks>
+        <Task><UID>1</UID><ID>1</ID><Name>Build</Name><OutlineLevel>1</OutlineLevel><Duration>PT16H0M0S</Duration><PercentComplete>100</PercentComplete></Task>
+        <Task><UID>2</UID><ID>2</ID><Name>Gate</Name><OutlineLevel>2</OutlineLevel><Duration>PT16H0M0S</Duration><PercentComplete>50</PercentComplete></Task>
+    </Tasks></Project>"#;
+    let imported = mspdi(xml);
+    assert_eq!(imported.project.tasks[0].percent_complete, 0);
+    assert!(!imported.project.tasks[0].done);
+    assert_eq!(imported.project.tasks[1].percent_complete, 50);
+}
+
+#[test]
+fn malformed_duration_progress_is_reported_and_reset_to_zero() {
+    for bad in ["-1", "101", "256", "9999999999999999999999999999", "50.5", "NaN", "", "oops"] {
+        let extra = format!("<PercentComplete>{bad}</PercentComplete>");
+        let i = mspdi(&plan(&[(1, "Gate", 16, &extra)]));
+        assert_eq!(i.project.tasks[0].percent_complete, 0, "{bad}");
+        assert!(!i.project.tasks[0].done);
+        assert_eq!(find(&i, "Percent complete").outcome, Outcome::Converted);
+    }
+    for percent in [0, 1, 99, 100] {
+        let extra = format!("<PercentComplete>{percent}</PercentComplete>");
+        let i = mspdi(&plan(&[(1, "Gate", 16, &extra)]));
+        assert_eq!(i.project.tasks[0].percent_complete, percent);
+        assert_eq!(i.project.tasks[0].done, percent == 100);
+        assert!(others(&i).is_empty());
     }
 }
 
@@ -335,8 +377,11 @@ fn hyperlinks_are_dropped_reported() {
 }
 
 #[test]
-fn custom_fields_are_dropped_reported() {
-    dropped("<ExtendedAttribute><FieldID>188743731</FieldID><Value>Garden</Value></ExtendedAttribute>", "Custom fields");
+fn task_custom_fields_are_imported_as_columns() {
+    let i = mspdi(&plan(&[(1, "Lay the patio", 16, "<ExtendedAttribute><FieldID>188743731</FieldID><Value>Garden</Value></ExtendedAttribute>")]));
+    assert!(others(&i).is_empty(), "{:#?}", others(&i));
+    assert_eq!(i.project.custom_columns[0].name, "Text1");
+    assert_eq!(i.project.tasks[0].custom_values.values().next().map(String::as_str), Some("Garden"));
 }
 
 #[test]
@@ -376,7 +421,7 @@ fn splits_are_dropped_reported() {
 #[test]
 fn recurring_tasks_are_dropped_reported() {
     let l = dropped("<Recurring>1</Recurring>", "Recurring task");
-    assert!(l.why.contains("occurrences"), "{}", l.why);
+    assert_eq!(l.why, "kept for export, not shown here");
 }
 
 proptest::proptest! {

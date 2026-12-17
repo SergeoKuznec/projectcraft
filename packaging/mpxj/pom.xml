@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fetches the MPXJ library (LGPL-2.1) and its dependencies from Maven Central for the release
+     build; nothing from it is stored in this repository. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>local.projectcraft</groupId>
+  <artifactId>mpxj-bundle</artifactId>
+  <version>1</version>
+  <dependencies>
+    <dependency>
+      <groupId>net.sf.mpxj</groupId>
+      <artifactId>mpxj</artifactId>
+      <version>16.12.1</version>
+    </dependency>
+  </dependencies>
+</project>

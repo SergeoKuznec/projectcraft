@@ -5,10 +5,15 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod assignment;
+mod baseline;
 mod cost;
+mod custom;
 mod duration;
 mod level;
+mod mspdi_preserved;
 mod outline;
+mod plan;
+mod progress;
 mod resource;
 mod resource_calendar;
 mod rows;
@@ -28,10 +33,21 @@ pub use assignment::{
     Assignment, AssignmentWork, MAX_ASSIGNMENTS, MAX_NAMES_TEXT, MAX_QUANTITY, MAX_TASK_ASSIGNMENTS, Units, assignment_work, default_units,
     parse_assignment_units, quantity_text,
 };
+pub use baseline::{Baseline, BaselineTask};
 pub use cost::{Currency, DEFAULT_CURRENCY_CODE, KNOWN_CURRENCIES, MAX_CURRENCY_DIGITS, MAX_CURRENCY_SYMBOL, assignment_cost, div_half_even};
+pub use custom::{
+    CustomColumn, CustomColumnId, CustomColumnSource, CustomFieldType, CustomLookupValue, CustomRawValue, MAX_CUSTOM_COLUMN_NAME, MAX_CUSTOM_COLUMNS,
+    MAX_CUSTOM_LOOKUP_VALUES, MAX_CUSTOM_VALUE,
+};
 pub use duration::{DurationUnit, duration_text, lag_text, parse_duration, parse_lag, parse_work};
 pub use level::{DEFAULT_PRIORITY, LevelReport, MAX_LEVEL_ROUNDS, MAX_PRIORITY, check_priority, level};
+pub use mspdi_preserved::{
+    ImportedTaskDates, MAX_PRESERVED_ELEMENT_BYTES, MAX_PRESERVED_ELEMENTS, MAX_PRESERVED_XML_BYTES, MspdiPreserved, PreservedElement,
+    PreservedObject, PreservedTask,
+};
 pub use outline::{CIRCULAR_OUTLINE, MAX_OUTLINE_LEVEL, Outline};
+pub use plan::{HiddenPlanColumns, PlanColumn};
+pub use progress::check_percent_complete;
 pub use projectcraft_time::Date;
 pub use resource::{
     AccrueAt, DEFAULT_CURRENCY_SYMBOL, DEFAULT_MINOR_DIGITS, FULL_TIME, MAX_MONEY, MAX_RESOURCE_TEXT, MAX_RESOURCES, MAX_UNITS, Resource,
@@ -201,7 +217,7 @@ impl Constraint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Task {
     pub id: TaskId,
     pub name: String,
@@ -227,6 +243,23 @@ pub struct Task {
     /// Microsoft Project's Fixed Cost field. A file without one has none.
     #[serde(default, skip_serializing_if = "is_no_cost")]
     pub fixed_cost: i64,
+    /// True exactly when stored progress is 100. Independent of scheduling and resource work.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub done: bool,
+    /// Duration progress, 0 to 100. A summary's stored input is ignored: use
+    /// [`Project::percent_complete_rollup`] for the task sheet and exports.
+    #[serde(default, skip_serializing_if = "is_zero_percent")]
+    pub percent_complete: u8,
+    /// Text keyed by stable project column IDs. Empty cells have no entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_values: BTreeMap<CustomColumnId, String>,
+    /// Original MSPDI task values for imported custom columns. The display value above is the
+    /// editable text; this map lets export preserve the source value until that text changes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_raw_values: BTreeMap<CustomColumnId, CustomRawValue>,
+    /// An accounting amount in minor units of the project currency, separate from fixed cost.
+    #[serde(default, skip_serializing_if = "is_no_cost")]
+    pub accounting: i64,
     /// Which of duration, units and work stays when another changes ([`TaskType`]). A file
     /// without one has Fixed Units.
     #[serde(default, skip_serializing_if = "TaskType::is_fixed_units")]
@@ -246,6 +279,80 @@ pub struct Task {
     /// [`schedule`]. A file without one has none.
     #[serde(default, skip_serializing_if = "is_no_cost")]
     pub leveling_delay: i64,
+}
+
+fn is_zero_percent(n: &u8) -> bool {
+    *n == 0
+}
+
+// A wire representation distinguishes missing legacy progress from an explicit zero.
+#[derive(Deserialize)]
+struct TaskData {
+    id: TaskId,
+    name: String,
+    duration: i64,
+    #[serde(default, skip_serializing_if = "DurationUnit::is_days")]
+    duration_unit: DurationUnit,
+    #[serde(default)]
+    preds: Vec<Link>,
+    #[serde(default, skip_serializing_if = "Constraint::is_asap")]
+    constraint: Constraint,
+    #[serde(default = "top_level", skip_serializing_if = "is_top_level")]
+    outline_level: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline: Option<Date>,
+    #[serde(default, skip_serializing_if = "is_no_cost")]
+    fixed_cost: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    done: bool,
+    #[serde(default, deserialize_with = "read_percent")]
+    percent_complete: Option<u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    custom_values: BTreeMap<CustomColumnId, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    custom_raw_values: BTreeMap<CustomColumnId, CustomRawValue>,
+    #[serde(default, skip_serializing_if = "is_no_cost")]
+    accounting: i64,
+    #[serde(default, skip_serializing_if = "TaskType::is_fixed_units")]
+    task_type: TaskType,
+    #[serde(default, skip_serializing_if = "is_false")]
+    effort_driven: bool,
+    #[serde(default = "default_priority", skip_serializing_if = "is_default_priority")]
+    priority: u32,
+    #[serde(default, skip_serializing_if = "is_no_cost")]
+    leveling_delay: i64,
+}
+
+fn read_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let value = u8::deserialize(d)?;
+    check_percent_complete(i64::from(value)).map(Some).map_err(serde::de::Error::custom)
+}
+
+impl<'de> Deserialize<'de> for Task {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = TaskData::deserialize(d)?;
+        let percent = raw.percent_complete.unwrap_or(if raw.done { 100 } else { 0 });
+        Ok(Self {
+            id: raw.id,
+            name: raw.name,
+            duration: raw.duration,
+            duration_unit: raw.duration_unit,
+            preds: raw.preds,
+            constraint: raw.constraint,
+            outline_level: raw.outline_level,
+            deadline: raw.deadline,
+            fixed_cost: raw.fixed_cost,
+            done: percent == 100,
+            percent_complete: percent,
+            custom_values: raw.custom_values,
+            custom_raw_values: raw.custom_raw_values,
+            accounting: raw.accounting,
+            task_type: raw.task_type,
+            effort_driven: raw.effort_driven,
+            priority: raw.priority,
+            leveling_delay: raw.leveling_delay,
+        })
+    }
 }
 
 fn default_priority() -> u32 {
@@ -573,6 +680,20 @@ pub struct Project {
     /// The task sheet's columns after ID and Task Name. A file without them shows every column.
     #[serde(default, skip_serializing_if = "Columns::is_default")]
     pub columns: Columns,
+    /// Optional Plan columns to hide. Older files show every Plan column.
+    #[serde(default, skip_serializing_if = "HiddenPlanColumns::is_empty")]
+    pub hidden_plan_columns: HiddenPlanColumns,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_columns: Vec<CustomColumn>,
+    /// Monotonic counter; deleted column IDs are not reused.
+    #[serde(default, skip_serializing_if = "is_first_id")]
+    pub next_custom_column_id: u32,
+    /// Opaque MSPDI fields retained for a later XML export. New projects have none.
+    #[serde(default, skip_serializing_if = "MspdiPreserved::is_empty")]
+    pub mspdi: MspdiPreserved,
+    /// The remembered original plan, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
 }
 
 fn is_first_id(n: &u32) -> bool {
@@ -593,6 +714,11 @@ impl Project {
             options: Options::default(),
             currency: Currency::default(),
             columns: Columns::default(),
+            hidden_plan_columns: HiddenPlanColumns::default(),
+            custom_columns: Vec::new(),
+            next_custom_column_id: 1,
+            mspdi: MspdiPreserved::default(),
+            baseline: None,
         }
     }
 

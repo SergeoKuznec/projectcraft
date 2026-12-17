@@ -7,12 +7,14 @@
 //! sheet's column names, then a task a row.
 //! An import always makes a new project; its dates are always worked out by ProjectCraft's
 //! scheduler, never taken from the file. Everything in the file that the project can't hold yet is
-//! listed in the report as converted, dropped or not yet imported; nothing is kept hidden. The
+//! listed in the report as converted, dropped, kept for export or not yet imported. Unsupported
+//! MSPDI XML is retained in bounded opaque fragments for a later MSPDI export. The
 //! file's own Start and Finish dates are only compared: each task whose dates differ is a line.
 //!
-//! Export writes the open project ([`export`]) as Microsoft Project XML, everything it holds with
-//! ProjectCraft's computed dates, so an exported file imports as the same project; or as a CSV of
-//! the task sheet's shown columns, each cell as the sheet shows it.
+//! Export writes the open project ([`export`]) as Microsoft Project XML, supported fields with
+//! ProjectCraft's computed dates; or as a CSV of the task sheet columns, including custom columns.
+//! CSV omits progress and MSPDI omits accounting. Call [`export_omissions`] before exporting to
+//! present any omissions to the user.
 //!
 //! Every file is hostile: DTDs and entities are refused, the file is capped at
 //! [`MAX_IMPORT_BYTES`] and its nesting at [`MAX_DEPTH`], and the model's caps (tasks, resources,
@@ -93,6 +95,34 @@ pub enum ExportError {
     NotYet(Format),
 }
 
+/// Data a format will omit. Call before export to show an accurate warning to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportOmission {
+    CustomFieldSlots,
+    CustomValueConversion,
+    PercentComplete,
+    Accounting,
+}
+
+pub fn export_omissions(format: Format, project: &Project) -> Vec<ExportOmission> {
+    let mut omissions = Vec::new();
+    if format == Format::Mspdi {
+        if mspdi_export::custom_field_slots_exhausted(project) {
+            omissions.push(ExportOmission::CustomFieldSlots);
+        }
+        if mspdi_export::has_invalid_custom_values(project) {
+            omissions.push(ExportOmission::CustomValueConversion);
+        }
+    }
+    if format == Format::Csv && project.tasks.iter().any(|t| t.percent_complete != 0) {
+        omissions.push(ExportOmission::PercentComplete);
+    }
+    if project.tasks.iter().any(|t| t.accounting != 0) {
+        omissions.push(ExportOmission::Accounting);
+    }
+    omissions
+}
+
 /// The project as a file in `format`, with `schedule`'s computed dates (Start, Finish, slack)
 /// where there is one. Deterministic: the same project and schedule give the same bytes, with
 /// nothing taken from the clock. A CSV starts with a byte order mark.
@@ -135,6 +165,8 @@ pub enum Outcome {
     Converted,
     /// Left out, and ProjectCraft has no plan to hold it soon.
     Dropped,
+    /// Retained as opaque MSPDI XML for export, but not shown in the model.
+    KeptForExport,
     /// Left out for now: a later version imports it.
     NotYetImported,
     /// A task whose Start or Finish, as ProjectCraft schedules it, isn't the file's.
@@ -147,6 +179,7 @@ impl Outcome {
         match self {
             Outcome::Converted => "Converted",
             Outcome::Dropped => "Dropped",
+            Outcome::KeptForExport => "Kept for export",
             Outcome::NotYetImported => "Not yet imported",
             Outcome::DatesDiffer => "Dates differ",
         }
@@ -165,8 +198,8 @@ pub struct ReportLine {
     pub why: String,
 }
 
-/// The list shown after an import of everything converted, dropped or not yet imported, and of
-/// every task whose dates differ from the file's.
+/// The list shown after an import of everything converted, dropped, kept for export or not yet
+/// imported, and of every task whose dates differ from the file's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportReport {
     pub format: Format,

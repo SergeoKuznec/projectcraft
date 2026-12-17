@@ -4,6 +4,9 @@
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
+/// A colour handed on from [`Tokens`], for code that only passes it along.
+pub type Colour = Color32;
+
 /// Every colour the UI uses.
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
@@ -27,12 +30,16 @@ pub struct Tokens {
     pub input_border: Color32,
     /// A task bar, a milestone diamond.
     pub bar: Color32,
+    /// The pale fill of an unfinished Plan task bar.
+    pub bar_plan: Color32,
     /// A critical task's bar.
     pub bar_critical: Color32,
     /// A warning indicator: a link that a constraint overrides.
     pub warning: Color32,
     /// A summary task's bar and its end points.
     pub bar_summary: Color32,
+    /// The original-plan comparison bar under a task's current bar.
+    pub baseline: Color32,
     /// A deadline marker on the Gantt Chart.
     pub deadline: Color32,
     /// A missed deadline: its marker and the indicator.
@@ -45,6 +52,12 @@ pub struct Tokens {
     pub overallocated: Color32,
     /// Behind a Resource Usage cell whose work is over Max Units.
     pub overallocated_fill: Color32,
+    pub brand: Color32,
+    pub brand_text: Color32,
+    pub today: Color32,
+    pub avatar_a: Color32,
+    pub avatar_b: Color32,
+    pub avatar_c: Color32,
 }
 
 impl Tokens {
@@ -67,15 +80,23 @@ impl Tokens {
             input: Color32::WHITE,
             input_border: Color32::from_rgb(0xC4, 0xC4, 0xC4),
             bar: Color32::from_rgb(0x3C, 0x78, 0xC8),
+            bar_plan: Color32::from_rgb(0xD9, 0xEA, 0xF8),
             bar_critical: Color32::from_rgb(0xC8, 0x3C, 0x3C),
             warning: Color32::from_rgb(0xB0, 0x5A, 0x00),
             bar_summary: Color32::from_rgb(0x30, 0x30, 0x30),
+            baseline: Color32::from_rgb(0x9E, 0x9E, 0x9E),
             deadline: Color32::from_rgb(0x2E, 0x7D, 0x32),
             deadline_missed: Color32::from_rgb(0xA3, 0x15, 0x7A),
             nonworking: Color32::from_rgb(0xEB, 0xEB, 0xEE),
             row_selected: Color32::from_rgb(0xD4, 0xE6, 0xF8),
             overallocated: Color32::from_rgb(0xC6, 0x28, 0x28),
             overallocated_fill: Color32::from_rgb(0xFB, 0xE3, 0xE3),
+            brand: Color32::from_rgb(0x18, 0x79, 0x4B),
+            brand_text: Color32::WHITE,
+            today: Color32::from_rgb(0xC6, 0x2F, 0x3E),
+            avatar_a: Color32::from_rgb(0x42, 0x76, 0xC6),
+            avatar_b: Color32::from_rgb(0x9A, 0x5D, 0xA6),
+            avatar_c: Color32::from_rgb(0xC4, 0x7B, 0x2C),
         }
     }
 
@@ -98,15 +119,23 @@ impl Tokens {
             input: Color32::from_rgb(0x1F, 0x1F, 0x1F),
             input_border: Color32::from_rgb(0x55, 0x55, 0x55),
             bar: Color32::from_rgb(0x5A, 0x96, 0xE6),
+            bar_plan: Color32::from_rgb(0x2F, 0x55, 0x78),
             bar_critical: Color32::from_rgb(0xE8, 0x62, 0x62),
             warning: Color32::from_rgb(0xF2, 0xA6, 0x3B),
             bar_summary: Color32::from_rgb(0xD2, 0xD2, 0xD2),
+            baseline: Color32::from_rgb(0x8A, 0x8A, 0x8A),
             deadline: Color32::from_rgb(0x6C, 0xC0, 0x70),
             deadline_missed: Color32::from_rgb(0xF0, 0x6A, 0xC8),
             nonworking: Color32::from_rgb(0x31, 0x31, 0x36),
             row_selected: Color32::from_rgb(0x23, 0x3F, 0x5C),
             overallocated: Color32::from_rgb(0xFF, 0x7A, 0x7A),
             overallocated_fill: Color32::from_rgb(0x4A, 0x24, 0x26),
+            brand: Color32::from_rgb(0x1B, 0x6E, 0x46),
+            brand_text: Color32::WHITE,
+            today: Color32::from_rgb(0xFF, 0x7A, 0x7A),
+            avatar_a: Color32::from_rgb(0x6E, 0xA8, 0xF5),
+            avatar_b: Color32::from_rgb(0xD6, 0x8B, 0xE4),
+            avatar_c: Color32::from_rgb(0xF0, 0xB0, 0x62),
         }
     }
 
